@@ -1,25 +1,12 @@
--- clean up a previous run of this script before starting
-if type(_G.VeniceAimCleanup) == "function" then pcall(_G.VeniceAimCleanup) end
-
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local HttpService = game:GetService("HttpService")
 
 local localPlayer = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
-
-local connections = {}
-local function track(conn)
-    table.insert(connections, conn)
-    return conn
-end
-
-local cleanupFn
-_G.VeniceAimCleanup = function() if cleanupFn then cleanupFn() end end
 
 -- ==========================================================
 --  SETTINGS  (everything OFF by default)
@@ -55,7 +42,14 @@ local PREDICTION_ENABLED = true
 local PREDICTION_FACTOR  = 1
 local PREDICTION_MIN_SPEED = 1
 local AIM_PART           = "Head"
-local AUTOLOAD_ENABLED   = false
+
+local vehiclesFolder = Workspace:WaitForChild("Vehicles")
+local liveFolder     = Workspace:WaitForChild("Live")
+local itemFolders    = {}
+for _, name in ipairs({ "Items", "Loot", "Pickups", "Drops", "ItemSpawns" }) do
+    local f = Workspace:FindFirstChild(name)
+    if f and f:IsA("Folder") then table.insert(itemFolders, f) end
+end
 
 local COLOR_PLAYER  = Color3.fromRGB(0, 255, 100)
 local COLOR_AI      = Color3.fromRGB(255, 60, 60)
@@ -65,7 +59,6 @@ local COLOR_BLACK   = Color3.fromRGB(0, 0, 0)
 
 local aimHeld = false
 local stickyTarget = nil
-local isLoading = false
 
 local drawFov = Drawing.new("Circle")
 drawFov.Thickness = 1.5
@@ -224,56 +217,16 @@ local function registerTarget(target, category)
     end)
 end
 
--- ==========================================================
---  FOLDER WATCHER (rebinds across matches)
--- ==========================================================
-local CATEGORY_FOLDERS = {
-    Vehicles = { "Vehicles" },
-    Live     = { "Live" },
-    Items    = { "Items", "Loot", "Pickups", "Drops", "ItemSpawns" },
-}
-
-local watchedFolders = {}
-
-local function watchFolder(folder, category)
-    if watchedFolders[folder] then return end
-    local rec = { category = category }
+local function scanAndWatch(folder, category)
     for _, item in ipairs(folder:GetChildren()) do task.spawn(registerTarget, item, category) end
-    rec.conn = folder.ChildAdded:Connect(function(newItem)
+    folder.ChildAdded:Connect(function(newItem)
         task.wait(0.1)
         registerTarget(newItem, category)
     end)
-    watchedFolders[folder] = rec
 end
-
-local function unwatchFolder(folder)
-    local rec = watchedFolders[folder]
-    if not rec then return end
-    if rec.conn then rec.conn:Disconnect() end
-    watchedFolders[folder] = nil
-end
-
-local function resolveFolders()
-    for category, names in pairs(CATEGORY_FOLDERS) do
-        for _, name in ipairs(names) do
-            local f = Workspace:FindFirstChild(name, true)
-            if f and f:IsA("Folder") then
-                watchFolder(f, category)
-                break
-            end
-        end
-    end
-end
-
-task.spawn(function()
-    while true do
-        pcall(resolveFolders)
-        for folder in pairs(watchedFolders) do
-            if not folder.Parent then unwatchFolder(folder) end
-        end
-        task.wait(2)
-    end
-end)
+scanAndWatch(vehiclesFolder, "Vehicles")
+scanAndWatch(liveFolder, "Live")
+for _, f in ipairs(itemFolders) do scanAndWatch(f, "Items") end
 
 -- ==========================================================
 --  ESP MATH
@@ -440,7 +393,7 @@ end
 -- ==========================================================
 --  INPUT
 -- ==========================================================
-track(UserInputService.InputBegan:Connect(function(input, gp)
+UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
     if not aimInputMatches(input) then return end
     if AIM_MODE == "Hold" then
@@ -450,15 +403,15 @@ track(UserInputService.InputBegan:Connect(function(input, gp)
         aimHeld = not aimHeld
         stickyTarget = nil
     end
-end))
+end)
 
-track(UserInputService.InputEnded:Connect(function(input, gp)
+UserInputService.InputEnded:Connect(function(input, gp)
     if AIM_MODE ~= "Hold" then return end
     if aimInputMatches(input) then
         aimHeld = false
         stickyTarget = nil
     end
-end))
+end)
 
 -- ==========================================================
 --  CAMERA / AIM APPLICATION
@@ -524,594 +477,223 @@ local Window = Rayfield:CreateWindow({
 local MainTab = Window:CreateTab({ name = "Main", icon = 93364949241311 })
 local VisualsTab = Window:CreateTab({ name = "Visuals", icon = 93364949241311 })
 local ColorsTab = Window:CreateTab({ name = "Colors", icon = 93364949241311 })
-local ConfigTab = Window:CreateTab({ name = "Config", icon = 93364949241311 })
 local StatsTab = Window:CreateTab({ name = "Stats", icon = 93364949241311 })
 
-local CFG = {}
-
-local function reg(key, getFn, setFn, comp)
-    CFG[key] = { get = getFn, set = setFn, comp = comp }
-end
-
-local function addToggle(tab, key, name, getFn, setFn)
-    local comp = tab:CreateToggle({
-        name = name,
-        currentValue = getFn(),
-        callback = function(v) setFn(v) end,
-    })
-    reg(key, getFn, setFn, comp)
-    return comp
-end
-
-local function addSlider(tab, key, name, range, inc, suffix, getFn, setFn)
-    local comp = tab:CreateSlider({
-        name = name,
-        range = range,
-        increment = inc,
-        suffix = suffix,
-        currentValue = getFn(),
-        callback = function(v) setFn(v) end,
-    })
-    reg(key, getFn, setFn, comp)
-    return comp
-end
-
-local function addDropdown(tab, key, name, options, getFn, setFn)
-    local comp
-    local ok = pcall(function()
-        comp = tab:CreateDropdown({
-            name = name,
-            options = options,
-            currentOption = getFn(),
-            callback = function(v) setFn(v) end,
-        })
-    end)
-    if ok and comp then reg(key, getFn, setFn, comp) end
-    return comp
-end
-
-local function addKeybind(tab, key, name, getFn, setFn)
-    local comp
-    local ok = pcall(function()
-        comp = tab:CreateKeybind({
-            name = name,
-            currentKeybind = getFn(),
-            callback = function(v) setFn(v) end,
-        })
-    end)
-    if ok and comp then reg(key, getFn, setFn, comp) end
-    return comp
-end
-
-local function addColor(tab, key, name, getFn, setFn)
-    local comp
-    local ok = pcall(function()
-        comp = tab:CreateColorPicker({
-            name = name,
-            currentValue = getFn(),
-            callback = function(v) setFn(v) end,
-        })
-    end)
-    if ok and comp then reg(key, getFn, setFn, comp) end
-    return comp
-end
-
--- ==========================================================
---  MAIN TAB
--- ==========================================================
-local aimPlayersToggle = addToggle(MainTab, "AIM_PLAYERS", "Aim at Players",
-    function() return AIM_PLAYERS end,
-    function(v) AIM_PLAYERS = v; stickyTarget = nil end)
-
-local aimBotsToggle = addToggle(MainTab, "AIM_BOTS", "Aim at Bots / AI",
-    function() return AIM_BOTS end,
-    function(v) AIM_BOTS = v; stickyTarget = nil end)
-
-addToggle(MainTab, "AIM_ENABLED", "Aimbot Enabled",
-    function() return AIM_ENABLED end,
-    function(v)
-        AIM_ENABLED = v
-        if not v then stickyTarget = nil end
-        if v and not isLoading and not AIM_PLAYERS and not AIM_BOTS and not AIM_VEHICLES then
+-- Main
+local aimPlayersToggle, aimBotsToggle
+aimPlayersToggle = MainTab:CreateToggle({
+    name = "Aim at Players",
+    currentValue = AIM_PLAYERS,
+    callback = function(state) AIM_PLAYERS = state; stickyTarget = nil end,
+})
+aimBotsToggle = MainTab:CreateToggle({
+    name = "Aim at Bots / AI",
+    currentValue = AIM_BOTS,
+    callback = function(state) AIM_BOTS = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Aimbot Enabled",
+    currentValue = AIM_ENABLED,
+    callback = function(state)
+        AIM_ENABLED = state
+        if not state then stickyTarget = nil end
+        if state and not AIM_PLAYERS and not AIM_BOTS and not AIM_VEHICLES then
             AIM_PLAYERS = true
             AIM_BOTS = true
             pcall(function() if aimPlayersToggle then aimPlayersToggle:Set(true) end end)
             pcall(function() if aimBotsToggle then aimBotsToggle:Set(true) end end)
         end
-    end)
+    end,
+})
+MainTab:CreateSlider({
+    name = "FOV Radius",
+    range = {20, 400},
+    increment = 1,
+    suffix = "pixels",
+    currentValue = FOV,
+    callback = function(value) FOV = value end,
+})
+MainTab:CreateSlider({
+    name = "Smoothness (0-1 = instant flick)",
+    range = {0, 20},
+    increment = 0.5,
+    suffix = "",
+    currentValue = SMOOTHNESS,
+    callback = function(value) SMOOTHNESS = value end,
+})
+MainTab:CreateToggle({
+    name = "Flick on Acquire",
+    currentValue = AIM_FLICK,
+    callback = function(state) AIM_FLICK = state end,
+})
+MainTab:CreateSlider({
+    name = "Max Aim Distance",
+    range = {50, 2000},
+    increment = 10,
+    suffix = "studs",
+    currentValue = MAX_AIM_DIST,
+    callback = function(value) MAX_AIM_DIST = value end,
+})
+MainTab:CreateToggle({
+    name = "Aim at Vehicles",
+    currentValue = AIM_VEHICLES,
+    callback = function(state) AIM_VEHICLES = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Team Check",
+    currentValue = AIM_TEAM_CHECK,
+    callback = function(state) AIM_TEAM_CHECK = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Visible Only (raycast)",
+    currentValue = AIM_VISIBLE_ONLY,
+    callback = function(state) AIM_VISIBLE_ONLY = state end,
+})
 
-addSlider(MainTab, "FOV", "FOV Radius", {20, 400}, 1, "pixels",
-    function() return FOV end, function(v) FOV = v end)
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Aim Part",
+        options = { "Head", "Torso", "UpperTorso", "HumanoidRootPart", "Nearest" },
+        currentOption = AIM_PART,
+        callback = function(opt) AIM_PART = opt; stickyTarget = nil end,
+    })
+end)
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Target Priority",
+        options = { "Crosshair", "Distance" },
+        currentOption = AIM_PRIORITY,
+        callback = function(opt) AIM_PRIORITY = opt end,
+    })
+end)
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Aim Mode",
+        options = { "Hold", "Toggle", "Always" },
+        currentOption = AIM_MODE,
+        callback = function(opt)
+            AIM_MODE = opt
+            if opt ~= "Always" then aimHeld = false end
+            stickyTarget = nil
+        end,
+    })
+end)
+pcall(function()
+    MainTab:CreateKeybind({
+        name = "Aim Key",
+        currentKeybind = AIM_KEY_NAME,
+        callback = function(key) AIM_KEY_NAME = key; stickyTarget = nil end,
+    })
+end)
 
-addSlider(MainTab, "SMOOTHNESS", "Smoothness (0-1 = instant flick)", {0, 20}, 0.5, "",
-    function() return SMOOTHNESS end, function(v) SMOOTHNESS = v end)
+-- Visuals
+local boxToggle, namesToggle, healthToggle
 
-addToggle(MainTab, "AIM_FLICK", "Flick on Acquire",
-    function() return AIM_FLICK end, function(v) AIM_FLICK = v end)
-
-addSlider(MainTab, "MAX_AIM_DIST", "Max Aim Distance", {50, 2000}, 10, "studs",
-    function() return MAX_AIM_DIST end, function(v) MAX_AIM_DIST = v end)
-
-addToggle(MainTab, "AIM_VEHICLES", "Aim at Vehicles",
-    function() return AIM_VEHICLES end, function(v) AIM_VEHICLES = v; stickyTarget = nil end)
-
-addToggle(MainTab, "AIM_TEAM_CHECK", "Team Check",
-    function() return AIM_TEAM_CHECK end, function(v) AIM_TEAM_CHECK = v; stickyTarget = nil end)
-
-addToggle(MainTab, "AIM_VISIBLE_ONLY", "Visible Only (raycast)",
-    function() return AIM_VISIBLE_ONLY end, function(v) AIM_VISIBLE_ONLY = v end)
-
-addDropdown(MainTab, "AIM_PART", "Aim Part",
-    { "Head", "Torso", "UpperTorso", "HumanoidRootPart", "Nearest" },
-    function() return AIM_PART end,
-    function(v) AIM_PART = v; stickyTarget = nil end)
-
-addDropdown(MainTab, "AIM_PRIORITY", "Target Priority",
-    { "Crosshair", "Distance" },
-    function() return AIM_PRIORITY end,
-    function(v) AIM_PRIORITY = v end)
-
-addDropdown(MainTab, "AIM_MODE", "Aim Mode",
-    { "Hold", "Toggle", "Always" },
-    function() return AIM_MODE end,
-    function(v)
-        AIM_MODE = v
-        if v ~= "Always" then aimHeld = false end
-        stickyTarget = nil
-    end)
-
-addKeybind(MainTab, "AIM_KEY_NAME", "Aim Key",
-    function() return AIM_KEY_NAME end,
-    function(v) AIM_KEY_NAME = v; stickyTarget = nil end)
-
--- ==========================================================
---  VISUALS TAB
--- ==========================================================
-local boxToggle = addToggle(VisualsTab, "ESP_BOX", "Show Boxes",
-    function() return ESP_BOX end, function(v) ESP_BOX = v end)
-
-local namesToggle = addToggle(VisualsTab, "ESP_NAMES", "Show Names / Distance",
-    function() return ESP_NAMES end, function(v) ESP_NAMES = v end)
-
-addToggle(VisualsTab, "ESP_ENABLED", "ESP Master Switch",
-    function() return ESP_ENABLED end,
-    function(v)
-        ESP_ENABLED = v
-        if v and not isLoading and not ESP_BOX and not ESP_NAMES then
+VisualsTab:CreateToggle({
+    name = "ESP Master Switch",
+    currentValue = ESP_ENABLED,
+    callback = function(state)
+        ESP_ENABLED = state
+        if state and not ESP_BOX and not ESP_NAMES then
             ESP_BOX = true
             ESP_NAMES = true
             pcall(function() if boxToggle then boxToggle:Set(true) end end)
             pcall(function() if namesToggle then namesToggle:Set(true) end end)
         end
-    end)
+    end,
+})
+VisualsTab:CreateSlider({
+    name = "ESP Range",
+    range = {50, 3000},
+    increment = 25,
+    suffix = "studs",
+    currentValue = ESP_RANGE,
+    callback = function(value) ESP_RANGE = value end,
+})
+VisualsTab:CreateSlider({
+    name = "Max Rendered Targets",
+    range = {10, 300},
+    increment = 10,
+    suffix = "",
+    currentValue = ESP_MAX_TARGETS,
+    callback = function(value) ESP_MAX_TARGETS = value end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Players",
+    currentValue = ESP_PLAYERS,
+    callback = function(state) ESP_PLAYERS = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Bots / AI",
+    currentValue = ESP_BOTS,
+    callback = function(state) ESP_BOTS = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Vehicles",
+    currentValue = ESP_VEHICLES,
+    callback = function(state) ESP_VEHICLES = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP World Items",
+    currentValue = ESP_ITEMS,
+    callback = function(state) ESP_ITEMS = state end,
+})
+boxToggle = VisualsTab:CreateToggle({
+    name = "Show Boxes",
+    currentValue = ESP_BOX,
+    callback = function(state) ESP_BOX = state end,
+})
+healthToggle = VisualsTab:CreateToggle({
+    name = "Show Health Bars",
+    currentValue = ESP_HEALTH,
+    callback = function(state) ESP_HEALTH = state end,
+})
+namesToggle = VisualsTab:CreateToggle({
+    name = "Show Names / Distance",
+    currentValue = ESP_NAMES,
+    callback = function(state) ESP_NAMES = state end,
+})
+VisualsTab:CreateToggle({
+    name = "Fade With Distance",
+    currentValue = ESP_FADE,
+    callback = function(state) ESP_FADE = state end,
+})
+VisualsTab:CreateSlider({
+    name = "Text Size",
+    range = {10, 24},
+    increment = 1,
+    suffix = "px",
+    currentValue = ESP_TEXT_SIZE,
+    callback = function(value)
+        ESP_TEXT_SIZE = value
+        for _, data in pairs(trackedTargets) do data.infoText.Size = value end
+    end,
+})
 
-addSlider(VisualsTab, "ESP_RANGE", "ESP Range", {50, 3000}, 25, "studs",
-    function() return ESP_RANGE end, function(v) ESP_RANGE = v end)
-
-addSlider(VisualsTab, "ESP_MAX_TARGETS", "Max Rendered Targets", {10, 300}, 10, "",
-    function() return ESP_MAX_TARGETS end, function(v) ESP_MAX_TARGETS = v end)
-
-addToggle(VisualsTab, "ESP_PLAYERS", "ESP Players",
-    function() return ESP_PLAYERS end, function(v) ESP_PLAYERS = v end)
-
-addToggle(VisualsTab, "ESP_BOTS", "ESP Bots / AI",
-    function() return ESP_BOTS end, function(v) ESP_BOTS = v end)
-
-addToggle(VisualsTab, "ESP_VEHICLES", "ESP Vehicles",
-    function() return ESP_VEHICLES end, function(v) ESP_VEHICLES = v end)
-
-addToggle(VisualsTab, "ESP_ITEMS", "ESP World Items",
-    function() return ESP_ITEMS end, function(v) ESP_ITEMS = v end)
-
-addToggle(VisualsTab, "ESP_HEALTH", "Show Health Bars",
-    function() return ESP_HEALTH end, function(v) ESP_HEALTH = v end)
-
-addToggle(VisualsTab, "ESP_FADE", "Fade With Distance",
-    function() return ESP_FADE end, function(v) ESP_FADE = v end)
-
-addSlider(VisualsTab, "ESP_TEXT_SIZE", "Text Size", {10, 24}, 1, "px",
-    function() return ESP_TEXT_SIZE end,
-    function(v)
-        ESP_TEXT_SIZE = v
-        for _, data in pairs(trackedTargets) do data.infoText.Size = v end
-    end)
-
--- ==========================================================
---  COLORS TAB
--- ==========================================================
-local function applyTagColor(tag, color)
-    for _, data in pairs(trackedTargets) do
-        if data.tagPrefix == tag then
-            data.box.Color = color
-            data.infoText.Color = color
-        end
-    end
-end
-
-addColor(ColorsTab, "COLOR_PLAYER", "[Player]",
-    function() return COLOR_PLAYER end,
-    function(v) COLOR_PLAYER = v; applyTagColor("[Player]", v) end)
-
-addColor(ColorsTab, "COLOR_AI", "[AI]",
-    function() return COLOR_AI end,
-    function(v) COLOR_AI = v; applyTagColor("[AI]", v) end)
-
-addColor(ColorsTab, "COLOR_VEHICLE", "[Vehicle]",
-    function() return COLOR_VEHICLE end,
-    function(v) COLOR_VEHICLE = v; applyTagColor("[Vehicle]", v) end)
-
-addColor(ColorsTab, "COLOR_ITEM", "[Item]",
-    function() return COLOR_ITEM end,
-    function(v) COLOR_ITEM = v; applyTagColor("[Item]", v) end)
-
--- ==========================================================
---  CONFIG TAB
--- ==========================================================
-local CONFIG_FOLDER = "venice_aim_cfg_" .. tostring(game.PlaceId)
-local META_PATH = CONFIG_FOLDER .. "/autoload.txt"
-local memoryStore = {}
-local fileApiOk = (type(writefile) == "function" and type(readfile) == "function")
-
-local configName = ""
-
-local CLAMP = {
-    FOV = {20, 400}, SMOOTHNESS = {0, 20}, MAX_AIM_DIST = {50, 2000},
-    ESP_RANGE = {50, 3000}, ESP_MAX_TARGETS = {10, 300}, ESP_TEXT_SIZE = {10, 24},
-}
-
-local ENUMS = {
-    AIM_MODE = { "Hold", "Toggle", "Always" },
-    AIM_PART = { "Head", "Torso", "UpperTorso", "HumanoidRootPart", "Nearest" },
-    AIM_PRIORITY = { "Crosshair", "Distance" },
-}
-
-local function ensureFolder()
-    if not fileApiOk then return end
+-- Colors
+local function addColorPicker(name, get, set)
     pcall(function()
-        if isfolder and not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
-    end)
-end
-
-local function cfgPath(name)
-    return CONFIG_FOLDER .. "/" .. name .. ".json"
-end
-
-local function serialize()
-    local out = {}
-    for key, e in pairs(CFG) do
-        local v = e.get()
-        if typeof(v) == "Color3" then
-            out[key] = { __c = true, r = v.R, g = v.G, b = v.B }
-        else
-            out[key] = v
-        end
-    end
-    return HttpService:JSONEncode(out)
-end
-
--- sanitize one loaded value against the current type/range
-local function sanitize(key, raw)
-    local e = CFG[key]
-    if not e then return nil end
-    local cur = e.get()
-
-    if type(cur) == "boolean" then
-        return raw == true
-    end
-    if type(cur) == "number" then
-        local n = tonumber(raw)
-        if not n or n ~= n then return cur end
-        local c = CLAMP[key]
-        if c then n = math.clamp(n, c[1], c[2]) end
-        return n
-    end
-    if typeof(cur) == "Color3" then
-        if type(raw) == "table" and raw.__c then
-            local r = tonumber(raw.r) or 0
-            local g = tonumber(raw.g) or 0
-            local b = tonumber(raw.b) or 0
-            return Color3.new(math.clamp(r, 0, 1), math.clamp(g, 0, 1), math.clamp(b, 0, 1))
-        end
-        return cur
-    end
-    if type(cur) == "string" then
-        if key == "AIM_KEY_NAME" then
-            if type(raw) == "string" and (Enum.UserInputType[raw] or Enum.KeyCode[raw]) then
-                return raw
-            end
-            return "MouseButton2"
-        end
-        local allowed = ENUMS[key]
-        if allowed then
-            if type(raw) == "string" and table.find(allowed, raw) then return raw end
-            return cur
-        end
-        return tostring(raw)
-    end
-    return cur
-end
-
-local function applyConfig(data)
-    isLoading = true
-    aimHeld = false
-    stickyTarget = nil
-
-    local resolved = {}
-    for key, raw in pairs(data) do
-        local e = CFG[key]
-        if e then
-            local v = sanitize(key, raw)
-            if v ~= nil then
-                resolved[key] = v
-                e.set(v)
-            end
-        end
-    end
-
-    -- never leave the aimbot enabled with no valid target category
-    if AIM_ENABLED and not (AIM_PLAYERS or AIM_BOTS or AIM_VEHICLES) then
-        AIM_PLAYERS = true
-        AIM_BOTS = true
-        resolved.AIM_PLAYERS = true
-        resolved.AIM_BOTS = true
-    end
-
-    isLoading = false
-
-    for key, v in pairs(resolved) do
-        local e = CFG[key]
-        if e and e.comp then
-            pcall(function() e.comp:Set(v) end)
-        end
-    end
-end
-
-local function saveConfig(name)
-    if name == nil or name == "" then name = "default" end
-    local json = serialize()
-    local saved = false
-    if fileApiOk then
-        ensureFolder()
-        saved = pcall(writefile, cfgPath(name), json)
-    end
-    if not saved then memoryStore[name] = json end
-    return name
-end
-
-local function loadConfig(name)
-    if name == nil or name == "" then return false end
-    local json
-    if fileApiOk then
-        pcall(function()
-            if isfile and isfile(cfgPath(name)) then json = readfile(cfgPath(name)) end
-        end)
-    end
-    if not json then json = memoryStore[name] end
-    if not json then return false end
-    local ok, data = pcall(function() return HttpService:JSONDecode(json) end)
-    if not ok or type(data) ~= "table" then return false end
-    applyConfig(data)
-    return true
-end
-
-local function deleteConfig(name)
-    if name == nil or name == "" then return false end
-    memoryStore[name] = nil
-    if fileApiOk then
-        pcall(function()
-            if isfile and isfile(cfgPath(name)) then delfile(cfgPath(name)) end
-        end)
-    end
-    return true
-end
-
-local function listConfigs()
-    local names = {}
-    if fileApiOk then
-        pcall(function()
-            if listfiles and isfolder and isfolder(CONFIG_FOLDER) then
-                for _, f in ipairs(listfiles(CONFIG_FOLDER)) do
-                    local n = f:match("([^/\\]+)%.json$")
-                    if n then table.insert(names, n) end
+        ColorsTab:CreateColorPicker({
+            name = name,
+            currentValue = get(),
+            callback = function(color)
+                set(color)
+                for _, data in pairs(trackedTargets) do
+                    if data.tagPrefix == name then
+                        data.box.Color = color
+                        data.infoText.Color = color
+                    end
                 end
-            end
-        end)
-    end
-    for n in pairs(memoryStore) do
-        if not table.find(names, n) then table.insert(names, n) end
-    end
-    table.sort(names)
-    return names
-end
-
-local function setAutoloadMeta(name)
-    if not fileApiOk then return end
-    ensureFolder()
-    pcall(writefile, META_PATH, name or "")
-end
-
-local function getAutoloadMeta()
-    if not fileApiOk then return nil end
-    local name
-    pcall(function()
-        if isfile and isfile(META_PATH) then name = readfile(META_PATH) end
+            end,
+        })
     end)
-    if name == nil or name == "" then return nil end
-    return name
 end
+addColorPicker("[Player]", function() return COLOR_PLAYER end, function(c) COLOR_PLAYER = c end)
+addColorPicker("[AI]", function() return COLOR_AI end, function(c) COLOR_AI = c end)
+addColorPicker("[Vehicle]", function() return COLOR_VEHICLE end, callback or function(c) COLOR_VEHICLE = c end)
+addColorPicker("[Item]", function() return COLOR_ITEM end, function(c) COLOR_ITEM = c end)
 
-local cfgListParagraph
-local cfgDropdown
-local selectedCfg = ""
-
-local function refreshConfigs()
-    local names = listConfigs()
-    if cfgListParagraph then
-        pcall(function()
-            cfgListParagraph:Set({
-                content = #names > 0 and table.concat(names, "\n") or "No saved configs."
-            })
-        end)
-    end
-    if cfgDropdown then
-        pcall(function() cfgDropdown:Refresh(names, false) end)
-    end
-end
-
-local nameInput
-pcall(function()
-    nameInput = ConfigTab:CreateInput({
-        name = "Config Name",
-        currentValue = "",
-        placeholder = "type a name",
-        removeTextAfterFocusLost = false,
-        callback = function(text) configName = text end,
-    })
-end)
-
-local function activeName()
-    if configName and configName ~= "" then return configName end
-    if selectedCfg and selectedCfg ~= "" then return selectedCfg end
-    return ""
-end
-
-ConfigTab:CreateButton({
-    name = "Save Config",
-    callback = function()
-        local name = activeName()
-        if name == "" then name = "default" end
-        saveConfig(name)
-        configName = name
-        if AUTOLOAD_ENABLED then setAutoloadMeta(name) end
-        refreshConfigs()
-        pcall(function() Rayfield:Notify({ Title = "Config", Content = "Saved: " .. name, Duration = 2 }) end)
-    end,
-})
-
-ConfigTab:CreateButton({
-    name = "Load Config",
-    callback = function()
-        local name = activeName()
-        if name == "" then return end
-        local ok = loadConfig(name)
-        if ok then
-            configName = name
-            resolveFolders()
-        end
-        pcall(function()
-            Rayfield:Notify({
-                Title = "Config",
-                Content = ok and ("Loaded: " .. name) or ("Not found: " .. name),
-                Duration = 2,
-            })
-        end)
-    end,
-})
-
-ConfigTab:CreateButton({
-    name = "Delete Config",
-    callback = function()
-        local name = activeName()
-        if name == "" then return end
-        deleteConfig(name)
-        if configName == name then configName = "" end
-        if selectedCfg == name then selectedCfg = "" end
-        refreshConfigs()
-        pcall(function() Rayfield:Notify({ Title = "Config", Content = "Deleted: " .. name, Duration = 2 }) end)
-    end,
-})
-
-ConfigTab:CreateButton({
-    name = "Refresh List",
-    callback = function() refreshConfigs() end,
-})
-
-ConfigTab:CreateButton({
-    name = "Copy Config To Clipboard",
-    callback = function()
-        local name = activeName()
-        if name == "" then return end
-        local json
-        if fileApiOk then
-            pcall(function()
-                if isfile and isfile(cfgPath(name)) then json = readfile(cfgPath(name)) end
-            end)
-        end
-        json = json or memoryStore[name]
-        if json and setclipboard then
-            pcall(setclipboard, json)
-            pcall(function() Rayfield:Notify({ Title = "Config", Content = "Copied " .. name, Duration = 2 }) end)
-        end
-    end,
-})
-
-addToggle(ConfigTab, "AUTOLOAD_ENABLED", "Autoload Last Saved Config",
-    function() return AUTOLOAD_ENABLED end,
-    function(v)
-        AUTOLOAD_ENABLED = v
-        if v then
-            local n = activeName()
-            if n ~= "" then setAutoloadMeta(n) end
-        else
-            setAutoloadMeta(nil)
-        end
-    end)
-
-pcall(function()
-    cfgDropdown = ConfigTab:CreateDropdown({
-        name = "Saved Configs",
-        options = {},
-        currentOption = "",
-        callback = function(opt) selectedCfg = opt end,
-    })
-end)
-
-pcall(function()
-    cfgListParagraph = ConfigTab:CreateParagraph({
-        title = "Available Configs",
-        content = "Press Refresh List.",
-    })
-end)
-
-local DEFAULTS = {}
-for key, e in pairs(CFG) do DEFAULTS[key] = e.get() end
-
-ConfigTab:CreateButton({
-    name = "Reset To Defaults",
-    callback = function()
-        isLoading = true
-        for key, e in pairs(CFG) do
-            if key ~= "AUTOLOAD_ENABLED" then e.set(DEFAULTS[key]) end
-        end
-        isLoading = false
-        for key, e in pairs(CFG) do
-            if key ~= "AUTOLOAD_ENABLED" and e.comp then
-                pcall(function() e.comp:Set(DEFAULTS[key]) end)
-            end
-        end
-        stickyTarget = nil
-        aimHeld = false
-    end,
-})
-
-task.defer(function()
-    resolveFolders()
-    refreshConfigs()
-    local auto = getAutoloadMeta()
-    if auto then
-        AUTOLOAD_ENABLED = true
-        local ok = loadConfig(auto)
-        if ok then
-            configName = auto
-            pcall(function() if nameInput then nameInput:Set(auto) end end)
-            pcall(function() Rayfield:Notify({ Title = "Config", Content = "Autoloaded: " .. auto, Duration = 2 }) end)
-        end
-    end
-end)
-
--- ==========================================================
---  STATS TAB
--- ==========================================================
+-- Stats
 local statsLabel
 pcall(function()
     statsLabel = StatsTab:CreateParagraph({
@@ -1121,8 +703,7 @@ pcall(function()
 end)
 
 task.spawn(function()
-    while true do
-        task.wait(0.5)
+    while task.wait(0.5) do
         local tracked = 0
         for _ in pairs(trackedTargets) do tracked += 1 end
         if statsLabel then
@@ -1137,10 +718,9 @@ end)
 -- ==========================================================
 --  RENDER LOOP
 -- ==========================================================
-track(RunService.RenderStepped:Connect(function(dt)
+RunService.RenderStepped:Connect(function(dt)
     camera = Workspace.CurrentCamera
     if not camera then return end
-    local realCF = camera.CFrame
 
     local vp = camera.ViewportSize
     drawFov.Position = Vector2.new(vp.X / 2, vp.Y / 2)
@@ -1156,12 +736,14 @@ track(RunService.RenderStepped:Connect(function(dt)
 
     if AIM_MODE == "Always" then aimHeld = AIM_ENABLED end
 
+    local camCF = camera.CFrame
+
     if AIM_ENABLED and aimHeld then
         if stickyTarget then
             local lockedData = trackedTargets[stickyTarget]
             local lockedPart = stickyTarget.Parent and getAimPart(stickyTarget)
             if lockedPart and lockedData and isTargetStillValid(stickyTarget, lockedPart) then
-                applyAimStep(lockedPart, lockedData, dt, realCF, false)
+                applyAimStep(lockedPart, lockedData, dt, camCF, false)
             else
                 stickyTarget = nil
             end
@@ -1170,14 +752,14 @@ track(RunService.RenderStepped:Connect(function(dt)
             local newTarget, newPart = findBestTarget()
             if newTarget and newPart then
                 stickyTarget = newTarget
-                applyAimStep(newPart, trackedTargets[newTarget], dt, realCF, AIM_FLICK)
+                applyAimStep(newPart, trackedTargets[newTarget], dt, camCF, AIM_FLICK)
             end
         end
     elseif not AIM_ENABLED then
         stickyTarget = nil
     end
 
-    local camPos = realCF.Position
+    local camPos = camCF.Position
     local char = localPlayer.Character
     local myRoot = char and char:FindFirstChild("HumanoidRootPart")
     local refPos = myRoot and myRoot.Position or camPos
@@ -1257,15 +839,4 @@ track(RunService.RenderStepped:Connect(function(dt)
         data.infoText.Text = string.format("%s %s (%.0fm)%s", data.tagPrefix, data.targetName, dist, extra)
         data.infoText.Position = Vector2.new(topLeft.X + (boxSize.X / 2), topLeft.Y - 18)
     end
-end))
-
--- ==========================================================
---  CLEANUP
--- ==========================================================
-cleanupFn = function()
-    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
-    connections = {}
-    for target in pairs(trackedTargets) do destroyDrawings(target) end
-    pcall(function() drawFov:Remove() end)
-    pcall(function() Rayfield:Destroy() end)
-end
+end)
