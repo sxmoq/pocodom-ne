@@ -1,0 +1,1014 @@
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+-- ==========================================================
+--  SETTINGS  (everything OFF by default)
+-- ==========================================================
+local ESP_ENABLED        = false
+local ESP_PLAYERS        = false
+local ESP_BOTS           = false
+local ESP_VEHICLES       = false
+local ESP_ITEMS          = false
+local ESP_BOX            = false
+local ESP_HEALTH         = false
+local ESP_NAMES          = false
+local ESP_FADE           = false
+local ESP_MAX_TARGETS    = 120
+local ESP_RANGE          = 1500
+local ESP_TEXT_SIZE      = 14
+
+local AIM_ENABLED        = false
+local AIM_PLAYERS        = false
+local AIM_BOTS           = false
+local AIM_VEHICLES       = false
+local AIM_TEAM_CHECK     = false
+local AIM_VISIBLE_ONLY   = false
+local AIM_FLICK          = true
+local AIM_PRIORITY       = "Crosshair"   -- Crosshair | Distance
+local AIM_MODE           = "Hold"        -- Hold | Toggle | Always
+local AIM_KEY_NAME       = "MouseButton2"
+
+local SILENT_ENABLED     = false
+local SILENT_PLAYERS     = false
+local SILENT_BOTS        = false
+local SILENT_VEHICLES    = false
+local SILENT_TEAM_CHECK  = false
+local SILENT_VISIBLE     = false
+local SILENT_ACTIVATION  = "Always"      -- Always | Hold Key
+local SILENT_HIT_CHANCE  = 100
+local SILENT_SHOW_FOV    = true
+local SILENT_FOV         = 120
+local SILENT_MAX_DIST    = 1000
+
+local MAX_DISTANCE       = 1500
+local MAX_AIM_DIST       = 800
+local FOV                = 120
+local SMOOTHNESS         = 1
+local PREDICTION_ENABLED = false
+local PREDICTION_FACTOR  = 1
+local PREDICTION_MIN_SPEED = 1
+local AIM_PART           = "Head"
+
+local vehiclesFolder = Workspace:WaitForChild("Vehicles")
+local liveFolder     = Workspace:WaitForChild("Live")
+local itemFolders    = {}
+for _, name in ipairs({ "Items", "Loot", "Pickups", "Drops", "ItemSpawns" }) do
+    local f = Workspace:FindFirstChild(name)
+    if f and f:IsA("Folder") then table.insert(itemFolders, f) end
+end
+
+local COLOR_PLAYER  = Color3.fromRGB(0, 255, 100)
+local COLOR_AI      = Color3.fromRGB(255, 60, 60)
+local COLOR_VEHICLE = Color3.fromRGB(0, 200, 255)
+local COLOR_ITEM    = Color3.fromRGB(255, 200, 0)
+local COLOR_BLACK   = Color3.fromRGB(0, 0, 0)
+
+local aimHeld = false
+local stickyTarget = nil
+local silentTarget = nil
+local silentActive = false
+local silentCFrame = nil
+local silentHookOk = false
+
+local drawFov = Drawing.new("Circle")
+drawFov.Thickness = 1.5
+drawFov.NumSides  = 64
+drawFov.Filled    = false
+drawFov.Color     = Color3.fromRGB(255, 255, 255)
+drawFov.Transparency = 1
+drawFov.Visible   = false
+
+local drawSilentFov = Drawing.new("Circle")
+drawSilentFov.Thickness = 1.5
+drawSilentFov.NumSides  = 64
+drawSilentFov.Filled    = false
+drawSilentFov.Color     = Color3.fromRGB(255, 0, 200)
+drawSilentFov.Transparency = 1
+drawSilentFov.Visible   = false
+
+-- ==========================================================
+--  SILENT AIM HOOK
+-- ==========================================================
+silentHookOk = pcall(function()
+    local mt = getrawmetatable(game)
+    local oldIndex = mt.__index
+    setreadonly(mt, false)
+    mt.__index = newcclosure(function(self, key)
+        if key == "CFrame" and silentActive and silentCFrame then
+            if self == camera or self == Workspace.CurrentCamera then
+                return silentCFrame
+            end
+        end
+        return oldIndex(self, key)
+    end)
+    setreadonly(mt, true)
+end)
+
+-- ==========================================================
+--  HELPERS
+-- ==========================================================
+local trackedTargets = {}
+local renderedCount = 0
+
+local function createDrawing(drawType, props)
+    local obj = Drawing.new(drawType)
+    for k, v in pairs(props) do obj[k] = v end
+    return obj
+end
+
+local function setDrawingsVisible(data, state)
+    if data.isVisible == state then return end
+    data.isVisible = state
+    data.boxOutline.Visible = state and ESP_BOX
+    data.box.Visible = state and ESP_BOX
+    data.infoText.Visible = state and ESP_NAMES
+    local showHealth = state and ESP_HEALTH and (data.hpRatio ~= nil)
+    data.healthBg.Visible = showHealth
+    data.healthFill.Visible = showHealth
+end
+
+local function destroyDrawings(target)
+    local data = trackedTargets[target]
+    if not data then return end
+    if data.healthConn then data.healthConn:Disconnect() end
+    data.boxOutline:Remove()
+    data.box:Remove()
+    data.healthBg:Remove()
+    data.healthFill:Remove()
+    data.infoText:Remove()
+    trackedTargets[target] = nil
+end
+
+local function getScreenDist(screenPos)
+    local vp = camera.ViewportSize
+    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+    return (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+end
+
+local function isTeammate(target)
+    local me = localPlayer.Team
+    if not me then return false end
+    local plr = Players:GetPlayerFromCharacter(target)
+    return plr ~= nil and plr.Team == me
+end
+
+local function aimInputMatches(input)
+    local ut = Enum.UserInputType[AIM_KEY_NAME]
+    if ut and input.UserInputType == ut then return true end
+    local kc = Enum.KeyCode[AIM_KEY_NAME]
+    if kc and input.KeyCode == kc then return true end
+    return false
+end
+
+local function getTargetRootAndHalfSize(target, category)
+    local rootPart, size
+    if target:IsA("Model") then
+        rootPart = target.PrimaryPart or target:FindFirstChild("HumanoidRootPart") or target:FindFirstChildWhichIsA("BasePart")
+        size = category == "Live" and Vector3.new(4, 5.5, 2) or target:GetExtentsSize()
+    elseif target:IsA("BasePart") then
+        rootPart = target
+        size = target.Size
+    end
+    if not rootPart or not size then return nil, nil end
+    local halfSize = Vector3.new(
+        math.min(size.X, 14) / 2,
+        math.min(size.Y, 10) / 2,
+        math.min(size.Z, 14) / 2
+    )
+    return rootPart, halfSize
+end
+
+-- ==========================================================
+--  TARGET REGISTRATION
+-- ==========================================================
+local function registerTarget(target, category)
+    if not (target:IsA("Model") or target:IsA("BasePart")) then return end
+    if localPlayer.Character and target == localPlayer.Character then return end
+    if trackedTargets[target] then return end
+
+    local rootPart, halfSize = getTargetRootAndHalfSize(target, category)
+    if not rootPart then return end
+
+    local currentColor, tagPrefix = COLOR_VEHICLE, "[Vehicle]"
+    if category == "Items" then currentColor, tagPrefix = COLOR_ITEM, "[Item]" end
+    local isPlayer, isAI = false, false
+    if category == "Live" then
+        if Players:FindFirstChild(target.Name) ~= nil then
+            currentColor, tagPrefix, isPlayer = COLOR_PLAYER, "[Player]", true
+        else
+            currentColor, tagPrefix, isAI = COLOR_AI, "[AI]", true
+        end
+    end
+
+    local data = {
+        rootPart = rootPart, halfSize = halfSize,
+        tagPrefix = tagPrefix, targetName = target.Name,
+        category = category, isPlayer = isPlayer, isAI = isAI,
+        isVisible = false, hpRatio = nil, hpColor = COLOR_PLAYER, healthConn = nil,
+        prevPos = nil, velocity = Vector3.zero,
+        aimCache = nil, aimCacheTime = 0,
+        boxOutline = createDrawing("Square", {Thickness=3, Filled=false, Color=COLOR_BLACK, Visible=false}),
+        box        = createDrawing("Square", {Thickness=1.5, Filled=false, Color=currentColor, Visible=false}),
+        healthBg   = createDrawing("Square", {Filled=true, Color=Color3.fromRGB(20,20,20), Transparency=0.7, Visible=false}),
+        healthFill = createDrawing("Square", {Filled=true, Color=COLOR_PLAYER, Visible=false}),
+        infoText   = createDrawing("Text", {Size=ESP_TEXT_SIZE, Center=true, Outline=true, OutlineColor=COLOR_BLACK, Color=currentColor, Font=2, Visible=false}),
+    }
+
+    local function updateHealth(hp, maxHp)
+        if maxHp and maxHp > 0 then
+            local ratio = math.clamp(hp / maxHp, 0, 1)
+            data.hpRatio = ratio
+            data.hpColor = Color3.fromHSV(ratio * 0.33, 1, 1)
+            data.healthFill.Color = data.hpColor
+        else
+            data.hpRatio = nil
+        end
+    end
+
+    local humanoid = target:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        updateHealth(humanoid.Health, humanoid.MaxHealth)
+        data.healthConn = humanoid.HealthChanged:Connect(function(newHp)
+            updateHealth(newHp, humanoid.MaxHealth)
+        end)
+    else
+        local healthObj = target:FindFirstChild("Health")
+        local maxHealthObj = target:FindFirstChild("MaxHealth")
+        if healthObj and (healthObj:IsA("NumberValue") or healthObj:IsA("IntValue")) then
+            local maxHp = (maxHealthObj and maxHealthObj.Value > 0) and maxHealthObj.Value or 100
+            updateHealth(healthObj.Value, maxHp)
+            data.healthConn = healthObj.Changed:Connect(function(newHp) updateHealth(newHp, maxHp) end)
+        elseif target:GetAttribute("Health") ~= nil then
+            local maxHp = target:GetAttribute("MaxHealth") or 100
+            updateHealth(target:GetAttribute("Health"), maxHp)
+            data.healthConn = target:GetAttributeChangedSignal("Health"):Connect(function()
+                updateHealth(target:GetAttribute("Health"), maxHp)
+            end)
+        end
+    end
+
+    trackedTargets[target] = data
+    target.AncestryChanged:Connect(function(_, parent)
+        if not parent then destroyDrawings(target) end
+    end)
+end
+
+local function scanAndWatch(folder, category)
+    for _, item in ipairs(folder:GetChildren()) do task.spawn(registerTarget, item, category) end
+    folder.ChildAdded:Connect(function(newItem)
+        task.wait(0.1)
+        registerTarget(newItem, category)
+    end)
+end
+scanAndWatch(vehiclesFolder, "Vehicles")
+scanAndWatch(liveFolder, "Live")
+for _, f in ipairs(itemFolders) do scanAndWatch(f, "Items") end
+
+-- ==========================================================
+--  ESP MATH
+-- ==========================================================
+local function getScreenBoundingBox(cf, halfSize)
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    local anyOnScreen = false
+    local hx, hy, hz = halfSize.X, halfSize.Y, halfSize.Z
+    for x = -1, 1, 2 do for y = -1, 1, 2 do for z = -1, 1, 2 do
+        local worldCorner = cf * Vector3.new(x * hx, y * hy, z * hz)
+        local screenPos, onScreen = camera:WorldToViewportPoint(worldCorner)
+        if screenPos.Z > 0 then
+            if onScreen then anyOnScreen = true end
+            if screenPos.X < minX then minX = screenPos.X end
+            if screenPos.Y < minY then minY = screenPos.Y end
+            if screenPos.X > maxX then maxX = screenPos.X end
+            if screenPos.Y > maxY then maxY = screenPos.Y end
+        end
+    end end end
+    if not anyOnScreen or minX >= maxX or minY >= maxY then return nil end
+    return Vector2.new(minX, minY), Vector2.new(maxX - minX, maxY - minY)
+end
+
+-- ==========================================================
+--  AIM MATH
+-- ==========================================================
+local function getAimPart(target)
+    if not target or not target.Parent then return nil end
+    if target:IsA("BasePart") then return target end
+    if not target:IsA("Model") then return nil end
+
+    local data = trackedTargets[target]
+    if data and data.aimCache and (tick() - data.aimCacheTime) < 0.15 then
+        local cached = data.aimCache
+        if cached.Parent then return cached end
+    end
+
+    local part
+    if AIM_PART == "Nearest" then
+        local bestD = math.huge
+        for _, p in ipairs(target:GetChildren()) do
+            if p:IsA("BasePart") and p.Transparency < 1 then
+                local sp, onScreen = camera:WorldToViewportPoint(p.Position)
+                if sp.Z > 0 and onScreen then
+                    local d = getScreenDist(sp)
+                    if d < bestD then bestD, part = d, p end
+                end
+            end
+        end
+        part = part or target.PrimaryPart or target:FindFirstChild("HumanoidRootPart")
+    else
+        local found = target:FindFirstChild(AIM_PART) or target:FindFirstChild("Head")
+            or target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
+        if found and found:IsA("BasePart") then part = found end
+    end
+
+    if data then data.aimCache, data.aimCacheTime = part, tick() end
+    return part
+end
+
+local function isCategoryAimable(data, target, cfg)
+    if data.category == "Live" then
+        if data.isPlayer then
+            if not cfg.players then return false end
+            if cfg.teamCheck and isTeammate(target) then return false end
+        elseif data.isAI then
+            if not cfg.bots then return false end
+        end
+    elseif data.category == "Vehicles" then
+        if not cfg.vehicles then return false end
+    else
+        return false
+    end
+    return true
+end
+
+local function isVisible(part, target, cfg)
+    if not cfg.visibleOnly then return true end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if localPlayer.Character then table.insert(ignore, localPlayer.Character) end
+    if target then table.insert(ignore, target) end
+    params.FilterDescendantsInstances = ignore
+    local origin = camera.CFrame.Position
+    local res = Workspace:Raycast(origin, part.Position - origin, params)
+    return res == nil
+end
+
+local function isValidAimTarget(target, cfg)
+    if not target or not target.Parent then return false end
+    local data = trackedTargets[target]
+    if not data then return false end
+    if not isCategoryAimable(data, target, cfg) then return false end
+    if data.hpRatio ~= nil and data.hpRatio <= 0 then return false end
+    if not getAimPart(target) then return false end
+    if data.isPlayer and target == localPlayer.Character then return false end
+    return true
+end
+
+local function isTargetStillValid(target, part, cfg)
+    if not isValidAimTarget(target, cfg) then return false end
+    if not part or not part.Parent then return false end
+    local char = localPlayer.Character
+    local refPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
+    if (part.Position - refPos).Magnitude > cfg.maxDist then return false end
+    local sp, onScreen = camera:WorldToViewportPoint(part.Position)
+    if sp.Z <= 0 or not onScreen then return false end
+    if getScreenDist(sp) > cfg.fov then return false end
+    if not isVisible(part, target, cfg) then return false end
+    return true
+end
+
+local function findBestTarget(cfg)
+    local char = localPlayer.Character
+    local refPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
+    local bestTarget, bestPart, bestScore = nil, nil, math.huge
+    for target, data in pairs(trackedTargets) do
+        if isValidAimTarget(target, cfg) then
+            local part = getAimPart(target)
+            if part then
+                local dist3D = (part.Position - refPos).Magnitude
+                if dist3D <= cfg.maxDist then
+                    local sp, onScreen = camera:WorldToViewportPoint(part.Position)
+                    if sp.Z > 0 and onScreen then
+                        local fovDist = getScreenDist(sp)
+                        if fovDist <= cfg.fov then
+                            local score = fovDist
+                            if cfg.priority == "Distance" then score = dist3D end
+                            if score < bestScore and isVisible(part, target, cfg) then
+                                bestScore, bestTarget, bestPart = score, target, part
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget, bestPart
+end
+
+local function aimCfg()
+    return {
+        players = AIM_PLAYERS, bots = AIM_BOTS, vehicles = AIM_VEHICLES,
+        teamCheck = AIM_TEAM_CHECK, visibleOnly = AIM_VISIBLE_ONLY,
+        priority = AIM_PRIORITY, fov = FOV, maxDist = MAX_AIM_DIST,
+    }
+end
+
+local function silentCfg()
+    return {
+        players = SILENT_PLAYERS, bots = SILENT_BOTS, vehicles = SILENT_VEHICLES,
+        teamCheck = SILENT_TEAM_CHECK, visibleOnly = SILENT_VISIBLE,
+        priority = AIM_PRIORITY, fov = SILENT_FOV, maxDist = SILENT_MAX_DIST,
+    }
+end
+
+-- ==========================================================
+--  PREDICTION
+-- ==========================================================
+local function updateVelocity(data, currentPos, dt)
+    if not data.prevPos then
+        data.prevPos, data.velocity = currentPos, Vector3.zero
+        return
+    end
+    if dt <= 0 or dt > 0.1 then return end
+    local newVel = (currentPos - data.prevPos) / dt
+    data.velocity = data.velocity and data.velocity:Lerp(newVel, 0.6) or newVel
+    data.prevPos = currentPos
+end
+
+local function getPredictedPosition(data, part)
+    local pos = part.Position
+    if not PREDICTION_ENABLED or data.category ~= "Live" then return pos end
+    local vel = data.velocity or Vector3.zero
+    if vel.Magnitude < PREDICTION_MIN_SPEED then return pos end
+    return pos + vel * PREDICTION_FACTOR
+end
+
+-- ==========================================================
+--  INPUT
+-- ==========================================================
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if not aimInputMatches(input) then return end
+    if AIM_MODE == "Hold" then
+        aimHeld = true
+        stickyTarget = nil
+    elseif AIM_MODE == "Toggle" then
+        aimHeld = not aimHeld
+        stickyTarget = nil
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input, gp)
+    if AIM_MODE ~= "Hold" then return end
+    if aimInputMatches(input) then
+        aimHeld = false
+        stickyTarget = nil
+    end
+end)
+
+-- ==========================================================
+--  CAMERA / AIM APPLICATION
+-- ==========================================================
+local function yawPitch(cf)
+    local lv = cf.LookVector
+    return math.atan2(-lv.X, -lv.Z), math.asin(math.clamp(lv.Y, -1, 1))
+end
+
+local function smoothAlpha(dt)
+    local s = SMOOTHNESS
+    if s <= 1 then return 1 end
+    return math.clamp(1 - math.exp(-dt * (12 / (s - 1))), 0.01, 1)
+end
+
+local function applyAimStep(targetPart, data, dt, camCF, forceInstant)
+    if not targetPart or not targetPart.Parent then return end
+
+    local camPos = camCF.Position
+    local targetPos = getPredictedPosition(data, targetPart)
+
+    local dir = targetPos - camPos
+    if dir.Magnitude < 0.001 then return end
+    local aimCF = CFrame.lookAt(camPos, camPos + dir.Unit)
+
+    local curYaw, curPitch = yawPitch(camCF)
+    local aimYaw, aimPitch = yawPitch(aimCF)
+
+    local dYaw = aimYaw - curYaw
+    dYaw = math.atan2(math.sin(dYaw), math.cos(dYaw))
+    local dPitch = aimPitch - curPitch
+
+    local instant = forceInstant or SMOOTHNESS <= 1
+    local alpha = instant and 1 or smoothAlpha(dt)
+    local stepYaw, stepPitch = dYaw * alpha, dPitch * alpha
+
+    local vp = camera.ViewportSize
+    local degPerPixelPitch = camera.FieldOfView / vp.Y
+    local aspect = vp.X / vp.Y
+    local hFovDeg = 2 * math.deg(math.atan(math.tan(math.rad(camera.FieldOfView) / 2) * aspect))
+    local degPerPixelYaw = hFovDeg / vp.X
+
+    local dxPixels = -math.deg(stepYaw) / math.max(0.0001, degPerPixelYaw)
+    local dyPixels = -math.deg(stepPitch) / math.max(0.0001, degPerPixelPitch)
+
+    local maxStep = instant and math.huge or (150 * math.max(dt * 60, 0.5))
+    if math.abs(dxPixels) > maxStep then dxPixels = math.sign(dxPixels) * maxStep end
+    if math.abs(dyPixels) > maxStep then dyPixels = math.sign(dyPixels) * maxStep end
+
+    if math.abs(dxPixels) < 0.35 and math.abs(dyPixels) < 0.35 then return end
+    mousemoverel(dxPixels, dyPixels)
+end
+
+-- ==========================================================
+--  UI
+-- ==========================================================
+local Window = Rayfield:CreateWindow({
+    name = "Aimbot Settings",
+    subtitle = "Rayfield Gen2",
+    sidebarLayout = true,
+})
+
+local MainTab = Window:CreateTab({ name = "Main", icon = 93364949241311 })
+local RageTab = Window:CreateTab({ name = "Ragebot", icon = 93364949241311 })
+local VisualsTab = Window:CreateTab({ name = "Visuals", icon = 93364949241311 })
+local ColorsTab = Window:CreateTab({ name = "Colors", icon = 93364949241311 })
+local StatsTab = Window:CreateTab({ name = "Stats", icon = 93364949241311 })
+
+-- Main
+MainTab:CreateToggle({
+    name = "Aimbot Enabled",
+    currentValue = AIM_ENABLED,
+    callback = function(state) AIM_ENABLED = state; if not state then stickyTarget = nil end end,
+})
+MainTab:CreateSlider({
+    name = "FOV Radius",
+    range = {20, 400},
+    increment = 1,
+    suffix = "pixels",
+    currentValue = FOV,
+    callback = function(value) FOV = value end,
+})
+MainTab:CreateSlider({
+    name = "Smoothness (0-1 = instant flick)",
+    range = {0, 20},
+    increment = 0.5,
+    suffix = "",
+    currentValue = SMOOTHNESS,
+    callback = function(value) SMOOTHNESS = value end,
+})
+MainTab:CreateToggle({
+    name = "Flick on Acquire",
+    currentValue = AIM_FLICK,
+    callback = function(state) AIM_FLICK = state end,
+})
+MainTab:CreateSlider({
+    name = "Max Aim Distance",
+    range = {50, 2000},
+    increment = 10,
+    suffix = "studs",
+    currentValue = MAX_AIM_DIST,
+    callback = function(value) MAX_AIM_DIST = value end,
+})
+MainTab:CreateToggle({
+    name = "Aim at Players",
+    currentValue = AIM_PLAYERS,
+    callback = function(state) AIM_PLAYERS = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Aim at Bots / AI",
+    currentValue = AIM_BOTS,
+    callback = function(state) AIM_BOTS = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Aim at Vehicles",
+    currentValue = AIM_VEHICLES,
+    callback = function(state) AIM_VEHICLES = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Team Check",
+    currentValue = AIM_TEAM_CHECK,
+    callback = function(state) AIM_TEAM_CHECK = state; stickyTarget = nil end,
+})
+MainTab:CreateToggle({
+    name = "Visible Only (raycast)",
+    currentValue = AIM_VISIBLE_ONLY,
+    callback = function(state) AIM_VISIBLE_ONLY = state end,
+})
+
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Aim Part",
+        options = { "Head", "Torso", "UpperTorso", "HumanoidRootPart", "Nearest" },
+        currentOption = AIM_PART,
+        callback = function(opt) AIM_PART = opt; stickyTarget = nil end,
+    })
+end)
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Target Priority",
+        options = { "Crosshair", "Distance" },
+        currentOption = AIM_PRIORITY,
+        callback = function(opt) AIM_PRIORITY = opt end,
+    })
+end)
+pcall(function()
+    MainTab:CreateDropdown({
+        name = "Aim Mode",
+        options = { "Hold", "Toggle", "Always" },
+        currentOption = AIM_MODE,
+        callback = function(opt)
+            AIM_MODE = opt
+            if opt ~= "Always" then aimHeld = false end
+            stickyTarget = nil
+        end,
+    })
+end)
+pcall(function()
+    MainTab:CreateKeybind({
+        name = "Aim Key",
+        currentKeybind = AIM_KEY_NAME,
+        callback = function(key) AIM_KEY_NAME = key; stickyTarget = nil end,
+    })
+end)
+
+-- Ragebot / silent aim
+RageTab:CreateToggle({
+    name = "Silent Aim (camera CFrame hook)",
+    currentValue = SILENT_ENABLED,
+    callback = function(state) SILENT_ENABLED = state; silentTarget = nil end,
+})
+RageTab:CreateSlider({
+    name = "Silent FOV",
+    range = {20, 400},
+    increment = 1,
+    suffix = "pixels",
+    currentValue = SILENT_FOV,
+    callback = function(value) SILENT_FOV = value end,
+})
+RageTab:CreateSlider({
+    name = "Silent Max Distance",
+    range = {50, 2000},
+    increment = 10,
+    suffix = "studs",
+    currentValue = SILENT_MAX_DIST,
+    callback = function(value) SILENT_MAX_DIST = value end,
+})
+RageTab:CreateSlider({
+    name = "Hit Chance",
+    range = {0, 100},
+    increment = 1,
+    suffix = "%",
+    currentValue = SILENT_HIT_CHANCE,
+    callback = function(value) SILENT_HIT_CHANCE = value end,
+})
+pcall(function()
+    RageTab:CreateDropdown({
+        name = "Activation",
+        options = { "Always", "Hold Key" },
+        currentOption = SILENT_ACTIVATION,
+        callback = function(opt) SILENT_ACTIVATION = opt end,
+    })
+end)
+RageTab:CreateToggle({
+    name = "Silent at Players",
+    currentValue = SILENT_PLAYERS,
+    callback = function(state) SILENT_PLAYERS = state end,
+})
+RageTab:CreateToggle({
+    name = "Silent at Bots / AI",
+    currentValue = SILENT_BOTS,
+    callback = function(state) SILENT_BOTS = state end,
+})
+RageTab:CreateToggle({
+    name = "Silent at Vehicles",
+    currentValue = SILENT_VEHICLES,
+    callback = function(state) SILENT_VEHICLES = state end,
+})
+RageTab:CreateToggle({
+    name = "Silent Team Check",
+    currentValue = SILENT_TEAM_CHECK,
+    callback = function(state) SILENT_TEAM_CHECK = state end,
+})
+RageTab:CreateToggle({
+    name = "Silent Visible Only",
+    currentValue = SILENT_VISIBLE,
+    callback = function(state) SILENT_VISIBLE = state end,
+})
+RageTab:CreateToggle({
+    name = "Show Silent FOV",
+    currentValue = SILENT_SHOW_FOV,
+    callback = function(state) SILENT_SHOW_FOV = state end,
+})
+pcall(function()
+    RageTab:CreateParagraph({
+        title = "Hook Status",
+        content = silentHookOk and "Camera CFrame hook installed." or "Hook unavailable in this executor.",
+    })
+end)
+
+-- Beta / prediction
+local BetaTab = Window:CreateTab({ name = "Beta", icon = 93364949241311 })
+BetaTab:CreateToggle({
+    name = "Enable Velocity Prediction",
+    currentValue = PREDICTION_ENABLED,
+    callback = function(state) PREDICTION_ENABLED = state end,
+})
+BetaTab:CreateSlider({
+    name = "Prediction Strength",
+    range = {0, 2},
+    increment = 0.05,
+    suffix = "x",
+    currentValue = PREDICTION_FACTOR,
+    callback = function(value) PREDICTION_FACTOR = value end,
+})
+
+-- Visuals
+local boxToggle, namesToggle, healthToggle
+
+VisualsTab:CreateToggle({
+    name = "ESP Master Switch",
+    currentValue = ESP_ENABLED,
+    callback = function(state)
+        ESP_ENABLED = state
+        if state and not ESP_BOX and not ESP_NAMES then
+            ESP_BOX = true
+            ESP_NAMES = true
+            pcall(function() if boxToggle then boxToggle:Set(true) end end)
+            pcall(function() if namesToggle then namesToggle:Set(true) end end)
+        end
+    end,
+})
+VisualsTab:CreateSlider({
+    name = "ESP Range",
+    range = {50, 3000},
+    increment = 25,
+    suffix = "studs",
+    currentValue = ESP_RANGE,
+    callback = function(value) ESP_RANGE = value end,
+})
+VisualsTab:CreateSlider({
+    name = "Max Rendered Targets",
+    range = {10, 300},
+    increment = 10,
+    suffix = "",
+    currentValue = ESP_MAX_TARGETS,
+    callback = function(value) ESP_MAX_TARGETS = value end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Players",
+    currentValue = ESP_PLAYERS,
+    callback = function(state) ESP_PLAYERS = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Bots / AI",
+    currentValue = ESP_BOTS,
+    callback = function(state) ESP_BOTS = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP Vehicles",
+    currentValue = ESP_VEHICLES,
+    callback = function(state) ESP_VEHICLES = state end,
+})
+VisualsTab:CreateToggle({
+    name = "ESP World Items",
+    currentValue = ESP_ITEMS,
+    callback = function(state) ESP_ITEMS = state end,
+})
+boxToggle = VisualsTab:CreateToggle({
+    name = "Show Boxes",
+    currentValue = ESP_BOX,
+    callback = function(state) ESP_BOX = state end,
+})
+healthToggle = VisualsTab:CreateToggle({
+    name = "Show Health Bars",
+    currentValue = ESP_HEALTH,
+    callback = function(state) ESP_HEALTH = state end,
+})
+namesToggle = VisualsTab:CreateToggle({
+    name = "Show Names / Distance",
+    currentValue = ESP_NAMES,
+    callback = function(state) ESP_NAMES = state end,
+})
+VisualsTab:CreateToggle({
+    name = "Fade With Distance",
+    currentValue = ESP_FADE,
+    callback = function(state) ESP_FADE = state end,
+})
+VisualsTab:CreateSlider({
+    name = "Text Size",
+    range = {10, 24},
+    increment = 1,
+    suffix = "px",
+    currentValue = ESP_TEXT_SIZE,
+    callback = function(value)
+        ESP_TEXT_SIZE = value
+        for _, data in pairs(trackedTargets) do data.infoText.Size = value end
+    end,
+})
+
+-- Colors
+local function addColorPicker(name, get, set)
+    pcall(function()
+        ColorsTab:CreateColorPicker({
+            name = name,
+            currentValue = get(),
+            callback = function(color)
+                set(color)
+                for _, data in pairs(trackedTargets) do
+                    if data.tagPrefix == name then
+                        data.box.Color = color
+                        data.infoText.Color = color
+                    end
+                end
+            end,
+        })
+    end)
+end
+addColorPicker("[Player]", function() return COLOR_PLAYER end, function(c) COLOR_PLAYER = c end)
+addColorPicker("[AI]", function() return COLOR_AI end, function(c) COLOR_AI = c end)
+addColorPicker("[Vehicle]", function() return COLOR_VEHICLE end, function(c) COLOR_VEHICLE = c end)
+addColorPicker("[Item]", function() return COLOR_ITEM end, function(c) COLOR_ITEM = c end)
+
+-- Stats
+local statsLabel
+pcall(function()
+    statsLabel = StatsTab:CreateParagraph({
+        title = "Live Stats",
+        content = "Tracked: 0 | Rendered: 0",
+    })
+end)
+
+task.spawn(function()
+    while task.wait(0.5) do
+        if statsLabel then
+            local tracked = 0
+            for _ in pairs(trackedTargets) do tracked += 1 end
+            pcall(function()
+                statsLabel:Set({ content = string.format("Tracked: %d | Rendered: %d | Silent: %s",
+                    tracked, renderedCount, silentTarget and silentTarget.Name or "-") })
+            end)
+        end
+    end
+end)
+
+-- ==========================================================
+--  RENDER LOOP
+-- ==========================================================
+RunService.RenderStepped:Connect(function(dt)
+    -- read the real camera CFrame before silent aim takes over reads
+    silentActive = false
+    silentCFrame = nil
+
+    camera = Workspace.CurrentCamera
+    if not camera then return end
+    local realCF = camera.CFrame
+
+    local vp = camera.ViewportSize
+    drawFov.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+    drawFov.Radius = FOV
+    drawFov.Color = aimHeld and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 255, 255)
+    drawFov.Visible = AIM_ENABLED
+
+    drawSilentFov.Position = Vector2.new(vp.X / 2, vp.Y / 2)
+    drawSilentFov.Radius = SILENT_FOV
+    drawSilentFov.Visible = SILENT_ENABLED and SILENT_SHOW_FOV
+
+    for _, data in pairs(trackedTargets) do
+        if data.rootPart and data.rootPart.Parent then
+            updateVelocity(data, data.rootPart.Position, dt)
+        end
+    end
+
+    if AIM_MODE == "Always" then aimHeld = AIM_ENABLED end
+
+    -- silent aim resolve
+    silentTarget = nil
+    if SILENT_ENABLED and silentHookOk then
+        local wantSilent = (SILENT_ACTIVATION == "Always") or aimHeld
+        if wantSilent then
+            local cfg = silentCfg()
+            local tgt, part = findBestTarget(cfg)
+            if tgt and part then
+                if math.random() * 100 <= SILENT_HIT_CHANCE then
+                    local pos = getPredictedPosition(trackedTargets[tgt], part)
+                    local origin = realCF.Position
+                    local dir = pos - origin
+                    if dir.Magnitude > 0.01 then
+                        silentTarget = tgt
+                        silentCFrame = CFrame.lookAt(origin, origin + dir.Unit)
+                        silentActive = true
+                    end
+                end
+            end
+        end
+    end
+
+    -- visible aimbot
+    if AIM_ENABLED and aimHeld then
+        local cfg = aimCfg()
+        if stickyTarget then
+            local lockedData = trackedTargets[stickyTarget]
+            local lockedPart = stickyTarget.Parent and getAimPart(stickyTarget)
+            if lockedPart and lockedData and isTargetStillValid(stickyTarget, lockedPart, cfg) then
+                applyAimStep(lockedPart, lockedData, dt, realCF, false)
+            else
+                stickyTarget = nil
+            end
+        end
+        if not stickyTarget then
+            local newTarget, newPart = findBestTarget(cfg)
+            if newTarget and newPart then
+                stickyTarget = newTarget
+                applyAimStep(newPart, trackedTargets[newTarget], dt, realCF, AIM_FLICK)
+            end
+        end
+    elseif not AIM_ENABLED then
+        stickyTarget = nil
+    end
+
+    local camPos = realCF.Position
+    local char = localPlayer.Character
+    local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+    local refPos = myRoot and myRoot.Position or camPos
+
+    renderedCount = 0
+
+    for target, data in pairs(trackedTargets) do
+        local rootPart = data.rootPart
+        if not target or not target.Parent or not rootPart or not rootPart.Parent then
+            destroyDrawings(target)
+            continue
+        end
+        if char and target == char then setDrawingsVisible(data, false) continue end
+
+        local allowed = ESP_ENABLED
+        if allowed then
+            if data.category == "Vehicles" then allowed = ESP_VEHICLES
+            elseif data.category == "Items" then allowed = ESP_ITEMS
+            elseif data.isPlayer then allowed = ESP_PLAYERS
+            else allowed = ESP_BOTS end
+        end
+        if not allowed or renderedCount >= ESP_MAX_TARGETS then
+            setDrawingsVisible(data, false)
+            continue
+        end
+
+        local dist = (refPos - rootPart.Position).Magnitude
+        if dist > ESP_RANGE then setDrawingsVisible(data, false) continue end
+
+        local topLeft, boxSize = getScreenBoundingBox(rootPart.CFrame, data.halfSize)
+        if not topLeft then setDrawingsVisible(data, false) continue end
+
+        setDrawingsVisible(data, true)
+        renderedCount += 1
+
+        data.boxOutline.Position = topLeft
+        data.boxOutline.Size = boxSize
+        data.box.Position = topLeft
+        data.box.Size = boxSize
+
+        if (stickyTarget == target and aimHeld) or silentTarget == target then
+            data.box.Color = Color3.fromRGB(255, 255, 0)
+            data.box.Thickness = 2.5
+        else
+            data.box.Color = data.isPlayer and COLOR_PLAYER
+                or (data.isAI and COLOR_AI)
+                or (data.category == "Items" and COLOR_ITEM)
+                or COLOR_VEHICLE
+            data.box.Thickness = 1.5
+        end
+
+        local fade = 1
+        if ESP_FADE then
+            fade = 1 - math.clamp(dist / math.max(ESP_RANGE, 1), 0, 1) * 0.8
+        end
+        data.box.Transparency = fade
+        data.boxOutline.Transparency = fade
+        data.infoText.Transparency = fade
+        data.infoText.Size = ESP_TEXT_SIZE
+
+        if data.hpRatio then
+            local barWidth = 3
+            local barX = topLeft.X - barWidth - 4
+            local fillHeight = boxSize.Y * data.hpRatio
+            data.healthBg.Position = Vector2.new(barX, topLeft.Y)
+            data.healthBg.Size = Vector2.new(barWidth, boxSize.Y)
+            data.healthBg.Transparency = 0.7 + (1 - fade) * 0.3
+            data.healthFill.Position = Vector2.new(barX, topLeft.Y + (boxSize.Y - fillHeight))
+            data.healthFill.Size = Vector2.new(barWidth, fillHeight)
+            data.healthFill.Transparency = fade
+        end
+
+        local extra = ""
+        if data.category == "Vehicles" and data.velocity then
+            extra = string.format(" | %.0f spd", data.velocity.Magnitude)
+        end
+        data.infoText.Text = string.format("%s %s (%.0fm)%s", data.tagPrefix, data.targetName, dist, extra)
+        data.infoText.Position = Vector2.new(topLeft.X + (boxSize.X / 2), topLeft.Y - 18)
+    end
+end)
