@@ -1,3 +1,6 @@
+-- clean up a previous run of this script before starting
+if type(_G.VeniceAimCleanup) == "function" then pcall(_G.VeniceAimCleanup) end
+
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
 local Players = game:GetService("Players")
@@ -8,7 +11,15 @@ local HttpService = game:GetService("HttpService")
 
 local localPlayer = Players.LocalPlayer
 local camera = Workspace.CurrentCamera
-local mouseRef = localPlayer:GetMouse()
+
+local connections = {}
+local function track(conn)
+    table.insert(connections, conn)
+    return conn
+end
+
+local cleanupFn
+_G.VeniceAimCleanup = function() if cleanupFn then cleanupFn() end end
 
 -- ==========================================================
 --  SETTINGS  (everything OFF by default)
@@ -37,37 +48,14 @@ local AIM_PRIORITY       = "Crosshair"
 local AIM_MODE           = "Hold"
 local AIM_KEY_NAME       = "MouseButton2"
 
-local SILENT_ENABLED     = false
-local SILENT_PLAYERS     = false
-local SILENT_BOTS        = false
-local SILENT_VEHICLES    = false
-local SILENT_TEAM_CHECK  = false
-local SILENT_VISIBLE     = false
-local SILENT_ACTIVATION  = "Always"
-local SILENT_HIT_CHANCE  = 100
-local SILENT_SHOW_FOV    = true
-local SILENT_FOV         = 120
-local SILENT_MAX_DIST    = 1000
-local SILENT_HOOK_HRP    = false
-local SILENT_HOOK_MOUSE  = false
-
-local MAX_DISTANCE       = 1500
 local MAX_AIM_DIST       = 800
 local FOV                = 120
 local SMOOTHNESS         = 1
-local PREDICTION_ENABLED = false
+local PREDICTION_ENABLED = true
 local PREDICTION_FACTOR  = 1
 local PREDICTION_MIN_SPEED = 1
 local AIM_PART           = "Head"
 local AUTOLOAD_ENABLED   = false
-
-local vehiclesFolder = Workspace:WaitForChild("Vehicles")
-local liveFolder     = Workspace:WaitForChild("Live")
-local itemFolders    = {}
-for _, name in ipairs({ "Items", "Loot", "Pickups", "Drops", "ItemSpawns" }) do
-    local f = Workspace:FindFirstChild(name)
-    if f and f:IsA("Folder") then table.insert(itemFolders, f) end
-end
 
 local COLOR_PLAYER  = Color3.fromRGB(0, 255, 100)
 local COLOR_AI      = Color3.fromRGB(255, 60, 60)
@@ -77,15 +65,6 @@ local COLOR_BLACK   = Color3.fromRGB(0, 0, 0)
 
 local aimHeld = false
 local stickyTarget = nil
-local silentTarget = nil
-local silentActive = false
-local silentCFrame = nil
-local silentPartCFrame = nil
-local silentRay = nil
-local silentHitCF = nil
-local silentHookOk = false
-local hookHits = 0
-local lastHookKey = "-"
 local isLoading = false
 
 local drawFov = Drawing.new("Circle")
@@ -95,76 +74,6 @@ drawFov.Filled    = false
 drawFov.Color     = Color3.fromRGB(255, 255, 255)
 drawFov.Transparency = 1
 drawFov.Visible   = false
-
-local drawSilentFov = Drawing.new("Circle")
-drawSilentFov.Thickness = 1.5
-drawSilentFov.NumSides  = 64
-drawSilentFov.Filled    = false
-drawSilentFov.Color     = Color3.fromRGB(255, 0, 200)
-drawSilentFov.Transparency = 1
-drawSilentFov.Visible   = false
-
--- ==========================================================
---  SILENT AIM HOOK
--- ==========================================================
-local hrpRef = nil
-
-silentHookOk = pcall(function()
-    local mt = getrawmetatable(game)
-    local oldIndex = mt.__index
-    setreadonly(mt, false)
-
-    mt.__index = newcclosure(function(self, key)
-        if silentActive then
-            if key == "CFrame" then
-                if self == camera then
-                    if silentCFrame then
-                        hookHits += 1
-                        lastHookKey = "Camera.CFrame"
-                        return silentCFrame
-                    end
-                elseif SILENT_HOOK_HRP and silentPartCFrame and hrpRef and self == hrpRef then
-                    hookHits += 1
-                    lastHookKey = "HRP.CFrame"
-                    return silentPartCFrame
-                end
-            elseif key == "UnitRay" then
-                if SILENT_HOOK_MOUSE and silentRay and self == mouseRef then
-                    hookHits += 1
-                    lastHookKey = "Mouse.UnitRay"
-                    return silentRay
-                end
-            elseif key == "Hit" then
-                if SILENT_HOOK_MOUSE and silentHitCF and self == mouseRef then
-                    hookHits += 1
-                    lastHookKey = "Mouse.Hit"
-                    return silentHitCF
-                end
-            end
-        end
-        return oldIndex(self, key)
-    end)
-
-    setreadonly(mt, true)
-end)
-
-pcall(function()
-    local mt = getrawmetatable(game)
-    local oldNamecall = mt.__namecall
-    setreadonly(mt, false)
-    mt.__namecall = newcclosure(function(self, ...)
-        if silentActive and silentCFrame and self == camera then
-            local method = getnamecallmethod()
-            if method == "GetRenderCFrame" then
-                hookHits += 1
-                lastHookKey = "Camera:GetRenderCFrame"
-                return silentCFrame
-            end
-        end
-        return oldNamecall(self, ...)
-    end)
-    setreadonly(mt, true)
-end)
 
 -- ==========================================================
 --  HELPERS
@@ -315,16 +224,56 @@ local function registerTarget(target, category)
     end)
 end
 
-local function scanAndWatch(folder, category)
+-- ==========================================================
+--  FOLDER WATCHER (rebinds across matches)
+-- ==========================================================
+local CATEGORY_FOLDERS = {
+    Vehicles = { "Vehicles" },
+    Live     = { "Live" },
+    Items    = { "Items", "Loot", "Pickups", "Drops", "ItemSpawns" },
+}
+
+local watchedFolders = {}
+
+local function watchFolder(folder, category)
+    if watchedFolders[folder] then return end
+    local rec = { category = category }
     for _, item in ipairs(folder:GetChildren()) do task.spawn(registerTarget, item, category) end
-    folder.ChildAdded:Connect(function(newItem)
+    rec.conn = folder.ChildAdded:Connect(function(newItem)
         task.wait(0.1)
         registerTarget(newItem, category)
     end)
+    watchedFolders[folder] = rec
 end
-scanAndWatch(vehiclesFolder, "Vehicles")
-scanAndWatch(liveFolder, "Live")
-for _, f in ipairs(itemFolders) do scanAndWatch(f, "Items") end
+
+local function unwatchFolder(folder)
+    local rec = watchedFolders[folder]
+    if not rec then return end
+    if rec.conn then rec.conn:Disconnect() end
+    watchedFolders[folder] = nil
+end
+
+local function resolveFolders()
+    for category, names in pairs(CATEGORY_FOLDERS) do
+        for _, name in ipairs(names) do
+            local f = Workspace:FindFirstChild(name, true)
+            if f and f:IsA("Folder") then
+                watchFolder(f, category)
+                break
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        pcall(resolveFolders)
+        for folder in pairs(watchedFolders) do
+            if not folder.Parent then unwatchFolder(folder) end
+        end
+        task.wait(2)
+    end
+end)
 
 -- ==========================================================
 --  ESP MATH
@@ -385,24 +334,24 @@ local function getAimPart(target)
     return part
 end
 
-local function isCategoryAimable(data, target, cfg)
+local function isCategoryAimable(data, target)
     if data.category == "Live" then
         if data.isPlayer then
-            if not cfg.players then return false end
-            if cfg.teamCheck and isTeammate(target) then return false end
+            if not AIM_PLAYERS then return false end
+            if AIM_TEAM_CHECK and isTeammate(target) then return false end
         elseif data.isAI then
-            if not cfg.bots then return false end
+            if not AIM_BOTS then return false end
         end
     elseif data.category == "Vehicles" then
-        if not cfg.vehicles then return false end
+        if not AIM_VEHICLES then return false end
     else
         return false
     end
     return true
 end
 
-local function isVisible(part, target, cfg)
-    if not cfg.visibleOnly then return true end
+local function isVisible(part, target)
+    if not AIM_VISIBLE_ONLY then return true end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     local ignore = {}
@@ -414,47 +363,47 @@ local function isVisible(part, target, cfg)
     return res == nil
 end
 
-local function isValidAimTarget(target, cfg)
+local function isValidAimTarget(target)
     if not target or not target.Parent then return false end
     local data = trackedTargets[target]
     if not data then return false end
-    if not isCategoryAimable(data, target, cfg) then return false end
+    if not isCategoryAimable(data, target) then return false end
     if data.hpRatio ~= nil and data.hpRatio <= 0 then return false end
     if not getAimPart(target) then return false end
     if data.isPlayer and target == localPlayer.Character then return false end
     return true
 end
 
-local function isTargetStillValid(target, part, cfg)
-    if not isValidAimTarget(target, cfg) then return false end
+local function isTargetStillValid(target, part)
+    if not isValidAimTarget(target) then return false end
     if not part or not part.Parent then return false end
     local char = localPlayer.Character
     local refPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
-    if (part.Position - refPos).Magnitude > cfg.maxDist then return false end
+    if (part.Position - refPos).Magnitude > MAX_AIM_DIST then return false end
     local sp, onScreen = camera:WorldToViewportPoint(part.Position)
     if sp.Z <= 0 or not onScreen then return false end
-    if getScreenDist(sp) > cfg.fov then return false end
-    if not isVisible(part, target, cfg) then return false end
+    if getScreenDist(sp) > FOV then return false end
+    if not isVisible(part, target) then return false end
     return true
 end
 
-local function findBestTarget(cfg)
+local function findBestTarget()
     local char = localPlayer.Character
     local refPos = char and char:FindFirstChild("HumanoidRootPart") and char.HumanoidRootPart.Position or camera.CFrame.Position
     local bestTarget, bestPart, bestScore = nil, nil, math.huge
     for target, data in pairs(trackedTargets) do
-        if isValidAimTarget(target, cfg) then
+        if isValidAimTarget(target) then
             local part = getAimPart(target)
             if part then
                 local dist3D = (part.Position - refPos).Magnitude
-                if dist3D <= cfg.maxDist then
+                if dist3D <= MAX_AIM_DIST then
                     local sp, onScreen = camera:WorldToViewportPoint(part.Position)
                     if sp.Z > 0 and onScreen then
                         local fovDist = getScreenDist(sp)
-                        if fovDist <= cfg.fov then
+                        if fovDist <= FOV then
                             local score = fovDist
-                            if cfg.priority == "Distance" then score = dist3D end
-                            if score < bestScore and isVisible(part, target, cfg) then
+                            if AIM_PRIORITY == "Distance" then score = dist3D end
+                            if score < bestScore and isVisible(part, target) then
                                 bestScore, bestTarget, bestPart = score, target, part
                             end
                         end
@@ -464,22 +413,6 @@ local function findBestTarget(cfg)
         end
     end
     return bestTarget, bestPart
-end
-
-local function aimCfg()
-    return {
-        players = AIM_PLAYERS, bots = AIM_BOTS, vehicles = AIM_VEHICLES,
-        teamCheck = AIM_TEAM_CHECK, visibleOnly = AIM_VISIBLE_ONLY,
-        priority = AIM_PRIORITY, fov = FOV, maxDist = MAX_AIM_DIST,
-    }
-end
-
-local function silentCfg()
-    return {
-        players = SILENT_PLAYERS, bots = SILENT_BOTS, vehicles = SILENT_VEHICLES,
-        teamCheck = SILENT_TEAM_CHECK, visibleOnly = SILENT_VISIBLE,
-        priority = AIM_PRIORITY, fov = SILENT_FOV, maxDist = SILENT_MAX_DIST,
-    }
 end
 
 -- ==========================================================
@@ -507,7 +440,7 @@ end
 -- ==========================================================
 --  INPUT
 -- ==========================================================
-UserInputService.InputBegan:Connect(function(input, gp)
+track(UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
     if not aimInputMatches(input) then return end
     if AIM_MODE == "Hold" then
@@ -517,15 +450,15 @@ UserInputService.InputBegan:Connect(function(input, gp)
         aimHeld = not aimHeld
         stickyTarget = nil
     end
-end)
+end))
 
-UserInputService.InputEnded:Connect(function(input, gp)
+track(UserInputService.InputEnded:Connect(function(input, gp)
     if AIM_MODE ~= "Hold" then return end
     if aimInputMatches(input) then
         aimHeld = false
         stickyTarget = nil
     end
-end)
+end))
 
 -- ==========================================================
 --  CAMERA / AIM APPLICATION
@@ -580,7 +513,7 @@ local function applyAimStep(targetPart, data, dt, camCF, forceInstant)
 end
 
 -- ==========================================================
---  UI REGISTRY
+--  UI
 -- ==========================================================
 local Window = Rayfield:CreateWindow({
     name = "Aimbot Settings",
@@ -589,7 +522,6 @@ local Window = Rayfield:CreateWindow({
 })
 
 local MainTab = Window:CreateTab({ name = "Main", icon = 93364949241311 })
-local RageTab = Window:CreateTab({ name = "Ragebot", icon = 93364949241311 })
 local VisualsTab = Window:CreateTab({ name = "Visuals", icon = 93364949241311 })
 local ColorsTab = Window:CreateTab({ name = "Colors", icon = 93364949241311 })
 local ConfigTab = Window:CreateTab({ name = "Config", icon = 93364949241311 })
@@ -733,76 +665,6 @@ addKeybind(MainTab, "AIM_KEY_NAME", "Aim Key",
     function(v) AIM_KEY_NAME = v; stickyTarget = nil end)
 
 -- ==========================================================
---  RAGE TAB
--- ==========================================================
-local silPlayersToggle = addToggle(RageTab, "SILENT_PLAYERS", "Silent at Players",
-    function() return SILENT_PLAYERS end, function(v) SILENT_PLAYERS = v end)
-
-local silBotsToggle = addToggle(RageTab, "SILENT_BOTS", "Silent at Bots / AI",
-    function() return SILENT_BOTS end, function(v) SILENT_BOTS = v end)
-
-addToggle(RageTab, "SILENT_ENABLED", "Silent Aim (camera CFrame hook)",
-    function() return SILENT_ENABLED end,
-    function(v)
-        SILENT_ENABLED = v
-        silentTarget = nil
-        hookHits = 0
-        if v and not isLoading and not SILENT_PLAYERS and not SILENT_BOTS and not SILENT_VEHICLES then
-            SILENT_PLAYERS = true
-            SILENT_BOTS = true
-            pcall(function() if silPlayersToggle then silPlayersToggle:Set(true) end end)
-            pcall(function() if silBotsToggle then silBotsToggle:Set(true) end end)
-        end
-    end)
-
-addSlider(RageTab, "SILENT_FOV", "Silent FOV", {20, 400}, 1, "pixels",
-    function() return SILENT_FOV end, function(v) SILENT_FOV = v end)
-
-addSlider(RageTab, "SILENT_MAX_DIST", "Silent Max Distance", {50, 2000}, 10, "studs",
-    function() return SILENT_MAX_DIST end, function(v) SILENT_MAX_DIST = v end)
-
-addSlider(RageTab, "SILENT_HIT_CHANCE", "Hit Chance", {0, 100}, 1, "%",
-    function() return SILENT_HIT_CHANCE end, function(v) SILENT_HIT_CHANCE = v end)
-
-addDropdown(RageTab, "SILENT_ACTIVATION", "Activation", { "Always", "Hold Key" },
-    function() return SILENT_ACTIVATION end, function(v) SILENT_ACTIVATION = v end)
-
-addToggle(RageTab, "SILENT_VEHICLES", "Silent at Vehicles",
-    function() return SILENT_VEHICLES end, function(v) SILENT_VEHICLES = v end)
-
-addToggle(RageTab, "SILENT_TEAM_CHECK", "Silent Team Check",
-    function() return SILENT_TEAM_CHECK end, function(v) SILENT_TEAM_CHECK = v end)
-
-addToggle(RageTab, "SILENT_VISIBLE", "Silent Visible Only",
-    function() return SILENT_VISIBLE end, function(v) SILENT_VISIBLE = v end)
-
-addToggle(RageTab, "SILENT_SHOW_FOV", "Show Silent FOV",
-    function() return SILENT_SHOW_FOV end, function(v) SILENT_SHOW_FOV = v end)
-
-addToggle(RageTab, "SILENT_HOOK_HRP", "Also Hook HumanoidRootPart",
-    function() return SILENT_HOOK_HRP end, function(v) SILENT_HOOK_HRP = v end)
-
-addToggle(RageTab, "SILENT_HOOK_MOUSE", "Also Hook Mouse (UnitRay / Hit)",
-    function() return SILENT_HOOK_MOUSE end, function(v) SILENT_HOOK_MOUSE = v end)
-
-local rageDebug
-pcall(function()
-    rageDebug = RageTab:CreateParagraph({
-        title = "Hook Debug",
-        content = silentHookOk and "Hook installed. Shoot something." or "Hook unavailable in this executor.",
-    })
-end)
-
--- ==========================================================
---  BETA TAB
--- ==========================================================
-local BetaTab = Window:CreateTab({ name = "Beta", icon = 93364949241311 })
-addToggle(BetaTab, "PREDICTION_ENABLED", "Enable Velocity Prediction",
-    function() return PREDICTION_ENABLED end, function(v) PREDICTION_ENABLED = v end)
-addSlider(BetaTab, "PREDICTION_FACTOR", "Prediction Strength", {0, 2}, 0.05, "x",
-    function() return PREDICTION_FACTOR end, function(v) PREDICTION_FACTOR = v end)
-
--- ==========================================================
 --  VISUALS TAB
 -- ==========================================================
 local boxToggle = addToggle(VisualsTab, "ESP_BOX", "Show Boxes",
@@ -885,12 +747,23 @@ addColor(ColorsTab, "COLOR_ITEM", "[Item]",
 -- ==========================================================
 --  CONFIG TAB
 -- ==========================================================
-local CONFIG_FOLDER = "venice_aim_cfg"
+local CONFIG_FOLDER = "venice_aim_cfg_" .. tostring(game.PlaceId)
 local META_PATH = CONFIG_FOLDER .. "/autoload.txt"
 local memoryStore = {}
 local fileApiOk = (type(writefile) == "function" and type(readfile) == "function")
 
 local configName = ""
+
+local CLAMP = {
+    FOV = {20, 400}, SMOOTHNESS = {0, 20}, MAX_AIM_DIST = {50, 2000},
+    ESP_RANGE = {50, 3000}, ESP_MAX_TARGETS = {10, 300}, ESP_TEXT_SIZE = {10, 24},
+}
+
+local ENUMS = {
+    AIM_MODE = { "Hold", "Toggle", "Always" },
+    AIM_PART = { "Head", "Torso", "UpperTorso", "HumanoidRootPart", "Nearest" },
+    AIM_PRIORITY = { "Crosshair", "Distance" },
+}
 
 local function ensureFolder()
     if not fileApiOk then return end
@@ -916,28 +789,81 @@ local function serialize()
     return HttpService:JSONEncode(out)
 end
 
+-- sanitize one loaded value against the current type/range
+local function sanitize(key, raw)
+    local e = CFG[key]
+    if not e then return nil end
+    local cur = e.get()
+
+    if type(cur) == "boolean" then
+        return raw == true
+    end
+    if type(cur) == "number" then
+        local n = tonumber(raw)
+        if not n or n ~= n then return cur end
+        local c = CLAMP[key]
+        if c then n = math.clamp(n, c[1], c[2]) end
+        return n
+    end
+    if typeof(cur) == "Color3" then
+        if type(raw) == "table" and raw.__c then
+            local r = tonumber(raw.r) or 0
+            local g = tonumber(raw.g) or 0
+            local b = tonumber(raw.b) or 0
+            return Color3.new(math.clamp(r, 0, 1), math.clamp(g, 0, 1), math.clamp(b, 0, 1))
+        end
+        return cur
+    end
+    if type(cur) == "string" then
+        if key == "AIM_KEY_NAME" then
+            if type(raw) == "string" and (Enum.UserInputType[raw] or Enum.KeyCode[raw]) then
+                return raw
+            end
+            return "MouseButton2"
+        end
+        local allowed = ENUMS[key]
+        if allowed then
+            if type(raw) == "string" and table.find(allowed, raw) then return raw end
+            return cur
+        end
+        return tostring(raw)
+    end
+    return cur
+end
+
 local function applyConfig(data)
     isLoading = true
+    aimHeld = false
+    stickyTarget = nil
+
     local resolved = {}
     for key, raw in pairs(data) do
         local e = CFG[key]
         if e then
-            local v = raw
-            if type(raw) == "table" and raw.__c then
-                v = Color3.new(raw.r, raw.g, raw.b)
+            local v = sanitize(key, raw)
+            if v ~= nil then
+                resolved[key] = v
+                e.set(v)
             end
-            resolved[key] = v
-            e.set(v)
         end
     end
+
+    -- never leave the aimbot enabled with no valid target category
+    if AIM_ENABLED and not (AIM_PLAYERS or AIM_BOTS or AIM_VEHICLES) then
+        AIM_PLAYERS = true
+        AIM_BOTS = true
+        resolved.AIM_PLAYERS = true
+        resolved.AIM_BOTS = true
+    end
+
     isLoading = false
+
     for key, v in pairs(resolved) do
         local e = CFG[key]
         if e and e.comp then
             pcall(function() e.comp:Set(v) end)
         end
     end
-    stickyTarget = nil
 end
 
 local function saveConfig(name)
@@ -1028,9 +954,7 @@ local function refreshConfigs()
         end)
     end
     if cfgDropdown then
-        pcall(function()
-            cfgDropdown:Refresh(names, false)
-        end)
+        pcall(function() cfgDropdown:Refresh(names, false) end)
     end
 end
 
@@ -1070,7 +994,10 @@ ConfigTab:CreateButton({
         local name = activeName()
         if name == "" then return end
         local ok = loadConfig(name)
-        if ok then configName = name end
+        if ok then
+            configName = name
+            resolveFolders()
+        end
         pcall(function()
             Rayfield:Notify({
                 Title = "Config",
@@ -1146,7 +1073,6 @@ pcall(function()
     })
 end)
 
--- capture defaults for reset
 local DEFAULTS = {}
 for key, e in pairs(CFG) do DEFAULTS[key] = e.get() end
 
@@ -1164,10 +1090,12 @@ ConfigTab:CreateButton({
             end
         end
         stickyTarget = nil
+        aimHeld = false
     end,
 })
 
 task.defer(function()
+    resolveFolders()
     refreshConfigs()
     local auto = getAutoloadMeta()
     if auto then
@@ -1175,9 +1103,7 @@ task.defer(function()
         local ok = loadConfig(auto)
         if ok then
             configName = auto
-            pcall(function()
-                if nameInput then nameInput:Set(auto) end
-            end)
+            pcall(function() if nameInput then nameInput:Set(auto) end end)
             pcall(function() Rayfield:Notify({ Title = "Config", Content = "Autoloaded: " .. auto, Duration = 2 }) end)
         end
     end
@@ -1195,22 +1121,14 @@ pcall(function()
 end)
 
 task.spawn(function()
-    while task.wait(0.5) do
+    while true do
+        task.wait(0.5)
         local tracked = 0
         for _ in pairs(trackedTargets) do tracked += 1 end
         if statsLabel then
             pcall(function()
-                statsLabel:Set({ content = string.format("Tracked: %d | Rendered: %d | Silent: %s",
-                    tracked, renderedCount, silentTarget and silentTarget.Name or "-") })
-            end)
-        end
-        if rageDebug then
-            pcall(function()
-                rageDebug:Set({ content = string.format(
-                    "Hook: %s | Reads: %d | Last: %s | Lock: %s",
-                    silentHookOk and "ok" or "FAILED", hookHits, lastHookKey,
-                    silentTarget and silentTarget.Name or "none"
-                ) })
+                statsLabel:Set({ content = string.format("Tracked: %d | Rendered: %d | Aim: %s",
+                    tracked, renderedCount, stickyTarget and stickyTarget.Name or "-") })
             end)
         end
     end
@@ -1219,13 +1137,7 @@ end)
 -- ==========================================================
 --  RENDER LOOP
 -- ==========================================================
-RunService.RenderStepped:Connect(function(dt)
-    silentActive = false
-    silentCFrame = nil
-    silentPartCFrame = nil
-    silentRay = nil
-    silentHitCF = nil
-
+track(RunService.RenderStepped:Connect(function(dt)
     camera = Workspace.CurrentCamera
     if not camera then return end
     local realCF = camera.CFrame
@@ -1236,11 +1148,6 @@ RunService.RenderStepped:Connect(function(dt)
     drawFov.Color = aimHeld and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 255, 255)
     drawFov.Visible = AIM_ENABLED
 
-    drawSilentFov.Position = Vector2.new(vp.X / 2, vp.Y / 2)
-    drawSilentFov.Radius = SILENT_FOV
-    drawSilentFov.Color = silentTarget and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 0, 200)
-    drawSilentFov.Visible = SILENT_ENABLED and SILENT_SHOW_FOV
-
     for _, data in pairs(trackedTargets) do
         if data.rootPart and data.rootPart.Parent then
             updateVelocity(data, data.rootPart.Position, dt)
@@ -1249,46 +1156,18 @@ RunService.RenderStepped:Connect(function(dt)
 
     if AIM_MODE == "Always" then aimHeld = AIM_ENABLED end
 
-    hrpRef = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
-
-    silentTarget = nil
-    if SILENT_ENABLED and silentHookOk then
-        local wantSilent = (SILENT_ACTIVATION == "Always") or aimHeld
-        if wantSilent then
-            local cfg = silentCfg()
-            local tgt, part = findBestTarget(cfg)
-            if tgt and part and math.random() * 100 <= SILENT_HIT_CHANCE then
-                local pos = getPredictedPosition(trackedTargets[tgt], part)
-                local origin = realCF.Position
-                local dir = pos - origin
-                if dir.Magnitude > 0.01 then
-                    local unit = dir.Unit
-                    silentTarget = tgt
-                    silentCFrame = CFrame.lookAt(origin, origin + unit)
-                    silentRay = Ray.new(origin, unit * 5000)
-                    silentHitCF = CFrame.new(pos)
-                    if SILENT_HOOK_HRP and hrpRef then
-                        silentPartCFrame = CFrame.new(hrpRef.Position) * silentCFrame.Rotation
-                    end
-                    silentActive = true
-                end
-            end
-        end
-    end
-
     if AIM_ENABLED and aimHeld then
-        local cfg = aimCfg()
         if stickyTarget then
             local lockedData = trackedTargets[stickyTarget]
             local lockedPart = stickyTarget.Parent and getAimPart(stickyTarget)
-            if lockedPart and lockedData and isTargetStillValid(stickyTarget, lockedPart, cfg) then
+            if lockedPart and lockedData and isTargetStillValid(stickyTarget, lockedPart) then
                 applyAimStep(lockedPart, lockedData, dt, realCF, false)
             else
                 stickyTarget = nil
             end
         end
         if not stickyTarget then
-            local newTarget, newPart = findBestTarget(cfg)
+            local newTarget, newPart = findBestTarget()
             if newTarget and newPart then
                 stickyTarget = newTarget
                 applyAimStep(newPart, trackedTargets[newTarget], dt, realCF, AIM_FLICK)
@@ -1339,7 +1218,7 @@ RunService.RenderStepped:Connect(function(dt)
         data.box.Position = topLeft
         data.box.Size = boxSize
 
-        if (stickyTarget == target and aimHeld) or silentTarget == target then
+        if stickyTarget == target and aimHeld then
             data.box.Color = Color3.fromRGB(255, 255, 0)
             data.box.Thickness = 2.5
         else
@@ -1378,4 +1257,15 @@ RunService.RenderStepped:Connect(function(dt)
         data.infoText.Text = string.format("%s %s (%.0fm)%s", data.tagPrefix, data.targetName, dist, extra)
         data.infoText.Position = Vector2.new(topLeft.X + (boxSize.X / 2), topLeft.Y - 18)
     end
-end)
+end))
+
+-- ==========================================================
+--  CLEANUP
+-- ==========================================================
+cleanupFn = function()
+    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+    connections = {}
+    for target in pairs(trackedTargets) do destroyDrawings(target) end
+    pcall(function() drawFov:Remove() end)
+    pcall(function() Rayfield:Destroy() end)
+end
