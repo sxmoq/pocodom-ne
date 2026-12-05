@@ -32,8 +32,6 @@ local AIM_TEAM_CHECK     = false
 local AIM_VISIBLE_ONLY   = false
 local AIM_FLICK          = true
 local AIM_PRIORITY       = "Crosshair"
-local AIM_MODE           = "Hold"
-local AIM_KEY_NAME       = "MouseButton2"
 
 local MAX_AIM_DIST       = 800
 local FOV                = 120
@@ -42,6 +40,9 @@ local PREDICTION_ENABLED = true
 local PREDICTION_FACTOR  = 1
 local PREDICTION_MIN_SPEED = 1
 local AIM_PART           = "Head"
+
+-- aim is permanently hold-to-aim on right mouse button
+local AIM_HOLD_INPUT     = Enum.UserInputType.MouseButton2
 
 local vehiclesFolder = Workspace:WaitForChild("Vehicles")
 local liveFolder     = Workspace:WaitForChild("Live")
@@ -114,14 +115,6 @@ local function isTeammate(target)
     if not me then return false end
     local plr = Players:GetPlayerFromCharacter(target)
     return plr ~= nil and plr.Team == me
-end
-
-local function aimInputMatches(input)
-    local ut = Enum.UserInputType[AIM_KEY_NAME]
-    if ut and input.UserInputType == ut then return true end
-    local kc = Enum.KeyCode[AIM_KEY_NAME]
-    if kc and input.KeyCode == kc then return true end
-    return false
 end
 
 local function getTargetRootAndHalfSize(target, category)
@@ -391,26 +384,19 @@ local function getPredictedPosition(data, part)
 end
 
 -- ==========================================================
---  INPUT
+--  INPUT  (hold right mouse button, locked)
 -- ==========================================================
 UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
-    if not aimInputMatches(input) then return end
-    if AIM_MODE == "Hold" then
-        aimHeld = true
-        stickyTarget = nil
-    elseif AIM_MODE == "Toggle" then
-        aimHeld = not aimHeld
-        stickyTarget = nil
-    end
+    if input.UserInputType ~= AIM_HOLD_INPUT then return end
+    aimHeld = true
+    stickyTarget = nil
 end)
 
 UserInputService.InputEnded:Connect(function(input, gp)
-    if AIM_MODE ~= "Hold" then return end
-    if aimInputMatches(input) then
-        aimHeld = false
-        stickyTarget = nil
-    end
+    if input.UserInputType ~= AIM_HOLD_INPUT then return end
+    aimHeld = false
+    stickyTarget = nil
 end)
 
 -- ==========================================================
@@ -492,11 +478,14 @@ aimBotsToggle = MainTab:CreateToggle({
     callback = function(state) AIM_BOTS = state; stickyTarget = nil end,
 })
 MainTab:CreateToggle({
-    name = "Aimbot Enabled",
+    name = "Aimbot Enabled (hold RMB)",
     currentValue = AIM_ENABLED,
     callback = function(state)
         AIM_ENABLED = state
-        if not state then stickyTarget = nil end
+        if not state then
+            stickyTarget = nil
+            aimHeld = false
+        end
         if state and not AIM_PLAYERS and not AIM_BOTS and not AIM_VEHICLES then
             AIM_PLAYERS = true
             AIM_BOTS = true
@@ -564,25 +553,6 @@ pcall(function()
         options = { "Crosshair", "Distance" },
         currentOption = AIM_PRIORITY,
         callback = function(opt) AIM_PRIORITY = opt end,
-    })
-end)
-pcall(function()
-    MainTab:CreateDropdown({
-        name = "Aim Mode",
-        options = { "Hold", "Toggle", "Always" },
-        currentOption = AIM_MODE,
-        callback = function(opt)
-            AIM_MODE = opt
-            if opt ~= "Always" then aimHeld = false end
-            stickyTarget = nil
-        end,
-    })
-end)
-pcall(function()
-    MainTab:CreateKeybind({
-        name = "Aim Key",
-        currentKeybind = AIM_KEY_NAME,
-        callback = function(key) AIM_KEY_NAME = key; stickyTarget = nil end,
     })
 end)
 
@@ -690,7 +660,7 @@ local function addColorPicker(name, get, set)
 end
 addColorPicker("[Player]", function() return COLOR_PLAYER end, function(c) COLOR_PLAYER = c end)
 addColorPicker("[AI]", function() return COLOR_AI end, function(c) COLOR_AI = c end)
-addColorPicker("[Vehicle]", function() return COLOR_VEHICLE end, callback or function(c) COLOR_VEHICLE = c end)
+addColorPicker("[Vehicle]", function() return COLOR_VEHICLE end, function(c) COLOR_VEHICLE = c end)
 addColorPicker("[Item]", function() return COLOR_ITEM end, function(c) COLOR_ITEM = c end)
 
 -- Stats
@@ -733,8 +703,6 @@ RunService.RenderStepped:Connect(function(dt)
             updateVelocity(data, data.rootPart.Position, dt)
         end
     end
-
-    if AIM_MODE == "Always" then aimHeld = AIM_ENABLED end
 
     local camCF = camera.CFrame
 
